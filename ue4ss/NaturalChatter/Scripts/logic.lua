@@ -11,6 +11,9 @@ M.DEFAULTS = {
     turn_step_deg = 2,
     -- Development (turn 5 perf test): attach the override to the camera instead of Cloud (same place as the game's).
     listener_test_camera = false,
+    -- Which way the listener on Cloud faces, so which way sounds pan: "camera" (left and right follow the screen),
+    -- "cloud" (they follow Cloud's body; turning the camera changes nothing) or "centre" (no panning at all).
+    listener_facing = "cloud",
     -- Our own volume curve for passers-by, on top of the game's: full volume within full_cm of Cloud, falling to
     -- floor at silent_cm (linear in decibels between them), times mob_gain everywhere. 0 = leave the game's level.
     own_curve = true,

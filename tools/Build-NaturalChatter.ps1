@@ -19,7 +19,7 @@ $ModRoot = Split-Path $PSScriptRoot -Parent
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'build-config.local.json' }
 $Config = [ordered]@{
     GameRoot    = $null  # FF7 Rebirth install folder
-    VanillaRoot = $null  # raw export root containing End\Content\DataObject\Resident
+    VanillaRoot = $null  # raw export root containing End\Content\DataObject
     UnrealReZen = $null  # UnrealReZen.exe
     DataBuilder = $null  # the shared DataBuilder source folder (ff7r-databuilder\src)
     BuildRoot   = $null
@@ -32,7 +32,8 @@ if (-not $Config.GameRoot) { throw "Set GameRoot in $ConfigPath (see build-confi
 
 $SpecFiles = @(Join-Path $ModRoot "data\$Variant.json")
 $specText = ((Get-Content -LiteralPath $SpecFiles[0]) | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
-$Tables = @(($specText | ConvertFrom-Json).tables | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.asset) })
+# Each table as its path under End\Content (DataObject/Resident/... or DataObject/Field/<area>/...)
+$Tables = @(($specText | ConvertFrom-Json).tables | ForEach-Object { 'End\Content\' + ($_.asset -replace '/', '\') })
 $PackageName = 'NaturalChatter_' + ($Variant -replace '[^A-Za-z0-9]', '') + '_P'
 $VariantRoot = Join-Path $Config.BuildRoot $Variant
 $Spec = Join-Path $VariantRoot 'spec.json'
@@ -93,11 +94,10 @@ function Invoke-Build {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     # The tables the spec starts from: the game's own.
-    $baseTables = Join-Path $base 'End\Content\DataObject\Resident'
-    New-Item -ItemType Directory -Path $baseTables -Force | Out-Null
     foreach ($table in $Tables) {
-        $source = Join-Path $Config.VanillaRoot "End\Content\DataObject\Resident\$table.uasset"
-        Copy-Item -LiteralPath $source -Destination $baseTables
+        $target = Join-Path $base $table
+        New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Config.VanillaRoot $table) -Destination $target
     }
 
     # One spec from all spec files (whole-line // comments allowed). DataBuilder rebuilds a table from the base for each
@@ -125,7 +125,7 @@ function Invoke-Build {
 
     # Only the rows the spec names may differ from the tables it started from.
     foreach ($table in $Tables) {
-        $relative = "End\Content\DataObject\Resident\$table.uasset"
+        $relative = $table
         $lines = @(& dotnet $Builder compare (Join-Path $base $relative) (Join-Path $staging $relative))
         $lines | Write-Host
     }
@@ -152,7 +152,7 @@ function Invoke-Build {
     $manifest = [ordered]@{
         PackageName = $PackageName
         Variant = $Variant
-        Base = @($Tables | ForEach-Object { [ordered]@{ Table = $_; SHA256 = (Get-Sha (Join-Path $baseTables "$_.uasset")) } })
+        Base = @($Tables | ForEach-Object { [ordered]@{ Table = $_; SHA256 = (Get-Sha (Join-Path $base $_)) } })
         BuiltAt = (Get-Date).ToString('o')
         Specs = @($SpecFiles | ForEach-Object { [ordered]@{ Path = (Split-Path $_ -Leaf); SHA256 = (Get-Sha $_) } })
         Assets = @(Get-ChildItem -LiteralPath $staging -Recurse -File | ForEach-Object {

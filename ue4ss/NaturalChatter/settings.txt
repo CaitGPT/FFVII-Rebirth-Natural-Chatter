@@ -9,6 +9,11 @@ enabled = 1
 # range below, people right beside Cloud would then sound distant).
 listener_on_player = 1
 
+# Which way that listener faces, so which way sounds pan: camera = left and right follow the screen (turning the
+# camera swings voices from ear to ear); cloud = they follow Cloud's body, and turning the camera changes nothing;
+# centre = no left and right at all.
+listener_facing = cloud
+
 # How far passers-by can be heard, in metres from you. They are at full volume within a fifth of this distance and
 # fade evenly to silence at it. 10 = full to 2 m, silent from 10 m. Try 7.5 for quieter towns, 12.5 or 15 for livelier
 # ones. 0 = the game's own range (full to 5 m, silent from 25 m, measured from the camera).

@@ -194,20 +194,28 @@ end
 steer = function(f)
     local controller, manager, root, root_address = state.controller, f.manager, f.root, f.root_address
     do
-        local cam = safe(function() return manager:GetCameraRotation() end)
-        local own = safe(function() return root:K2_GetComponentRotation() end)
-        local cam_yaw, own_yaw = cam and safe(function() return cam.Yaw end), own and safe(function() return own.Yaw end)
-        if type(cam_yaw) ~= "number" or type(own_yaw) ~= "number" then return end
-        local yaw = (cam_yaw - own_yaw + 540) % 360 - 180
+        local facing = state.facing or settings.listener_facing
+        local yaw, roll = 0.0, 0.0
+        if facing == "centre" then
+            -- the listener's right-hand side points up: every sound around Cloud is straight ahead of it, so none pans
+            roll = 90.0
+        elseif facing ~= "cloud" then
+            local cam = safe(function() return manager:GetCameraRotation() end)
+            local own = safe(function() return root:K2_GetComponentRotation() end)
+            local cam_yaw, own_yaw = cam and safe(function() return cam.Yaw end), own and safe(function() return own.Yaw end)
+            if type(cam_yaw) ~= "number" or type(own_yaw) ~= "number" then return end
+            yaw = (cam_yaw - own_yaw + 540) % 360 - 180
+        end
         local z = state.listener_z or 0.0
-        if state.listener_on == root_address and state.listener_yaw and state.listener_on_z == z and math.abs((yaw - state.listener_yaw + 540) % 360 - 180) < settings.turn_step_deg then
+        if state.listener_on == root_address and state.listener_yaw and state.listener_on_z == z and state.listener_roll == roll
+            and math.abs((yaw - state.listener_yaw + 540) % 360 - 180) < settings.turn_step_deg then
             return
         end
         -- Rotation is added to the component's own (UE: GetAudioListenerPosition), so this faces the camera's way.
         local ok = pcall(function()
-            controller:SetAudioListenerOverride(root, {X = 0.0, Y = 0.0, Z = z}, {Pitch = 0.0, Yaw = yaw, Roll = 0.0})
+            controller:SetAudioListenerOverride(root, {X = 0.0, Y = 0.0, Z = z}, {Pitch = 0.0, Yaw = yaw, Roll = roll})
         end)
-        state.listener_on_z = z
+        state.listener_on_z, state.listener_roll = z, roll
         if state.listener_on ~= root_address then log("listener on Cloud" .. (ok and "" or " (call failed)")) end
         state.listener_on, state.listener_yaw = root_address, yaw
         state.listener_turns = (state.listener_turns or 0) + 1
@@ -542,6 +550,14 @@ if settings.probe then
         if pawn then apply_listener(pawn) end
         log(string.format("mode %s: asset %s listener %s z %.0f", name, asset, listener, z))
     end
+    -- Ctrl+Shift+L: the listener on Cloud faces the camera's way, Cloud's way, then the centre (no panning), in turn
+    key("L", function()
+        local order = {camera = "cloud", cloud = "centre", centre = "camera"}
+        state.facing = order[state.facing or settings.listener_facing] or "camera"
+        state.listener_yaw = nil
+        if state.fast then steer(state.fast) end
+        log("facing " .. state.facing)
+    end)
     key("F1", function() set_mode("game-range", "vanilla", "camera", 0.0) end)
     key("F2", function() set_mode("x2", "x2", "player", 0.0) end)
     key("F11", function() set_mode("x3", "x3", "player", 0.0) end)

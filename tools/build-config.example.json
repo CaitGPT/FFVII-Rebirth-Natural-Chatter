@@ -1,7 +1,7 @@
 {
-  "GameRoot": "D:\\Epic Games\\FinalFantasyVIIRebirth",
-  "VanillaRoot": "D:\\FF7RebirthModding\\GameExports\\vanilla-epic-1.005-2026-11-13\\Exports",
-  "UnrealReZen": "D:\\FF7RebirthModding\\Tools\\UnrealReZen\\UnrealReZen.exe",
-  "DataBuilder": "D:\\AgentWork\\claude-worktrees\\FFVII Rebirth Modding\\overhear-npcs-764-9bec2a\\Tools\\ff7r-databuilder\\src",
-  "BuildRoot": "D:\\FF7RebirthModding\\Mods\\NaturalChatter\\Build"
+  "GameRoot": "C:\\Games\\FinalFantasyVIIRebirth",
+  "VanillaRoot": "C:\\Modding\\vanilla-exports",
+  "UnrealReZen": "C:\\Modding\\UnrealReZen\\UnrealReZen.exe",
+  "DataBuilder": "C:\\Modding\\ff7r-databuilder\\src",
+  "BuildRoot": "C:\\Modding\\NaturalChatter\\Build"
 }

@@ -35,14 +35,34 @@ starts, with its distance from Cloud and from the camera.
 
 Once a second on the game thread (and after each load): if there is a party pawn, the camera's view target is that pawn or the field's
 `CameraActor`, and the pawn is not in a cutscene (`AnimInstance.bPlayingCutScene`), the mod calls
-`SetAudioListenerOverride(Cloud's root, no offset, yaw)`. The yaw is the camera's yaw minus Cloud's, because UE adds
-the override rotation to the component's rotation. So distance is measured from Cloud while left and right still
-follow the screen. Otherwise it calls `ClearAudioListenerOverride` and the game's listener is back. Every 200 ms in between it
-re-reads the two yaws and calls again only when the result moved 2 degrees or more (see Cost).
+`SetAudioListenerOverride(Cloud's root, no offset, rotation)`. UE adds the override rotation to the component's, so a
+zero rotation faces Cloud's way. Otherwise it calls `ClearAudioListenerOverride` and the game's listener is back.
+
+`listener_facing` picks the rotation:
+- `cloud` (default since turn 9): zero, so left and right follow Cloud's body and turning the camera changes nothing.
+- `camera`: the camera's yaw minus Cloud's, so left and right follow the screen. Every 200 ms the mod re-reads the two
+  yaws and calls again when the result moved 2 degrees or more (see Cost).
+- `centre`: roll 90, so the listener's right-hand side points up and no sound around Cloud pans.
+
+Turn 9, Costa del Sol, Cloud still 4.8 m from Dokaccha and facing him, the camera turned to 0, 90, 180 and 270 degrees
+from Cloud's yaw, his line replayed at each, peak left / right in dBFS [game turn 9]:
+
+| Facing | 0 | 90 | 180 | 270 |
+|---|---|---|---|---|
+| camera | -16.9 / -16.7 | -13.0 / -50.9 | -19.8 / -20.0 | -51.7 / -13.2 |
+| cloud | -16.3 / -16.7 | -16.3 / -16.7 | -16.3 / -16.7 | -16.5 / -16.9 |
+| centre | -16.6 / -17.5 | same | same | same |
+
+The game's voices pan hard: side-on, the far ear is about 36 dB down and the near ear up about 3 dB, which a player
+hears as the volume changing when the camera turns. With the game's own listener the camera's distance to the speaker
+also swung from 2.3 to 7.7 m as it turned [game turn 9].
 
 In the field the view target is a `CameraActor`, not the pawn; the first build waited for the pawn and never engaged
 [game turn 2]. During a conversation with Ned the party pawn is gone, so the listener stays on the camera from the
 start of the talk to the end of the challenge prompt, and returns to Cloud as the field comes back [game turn 3].
+In cutscenes the party pawn is gone as well: entering Priscilla's rescue in Under Junon the mod gave the listener
+back to the game as each scene began and took it back on Cloud 9 to 33 s after the field returned, and the scene
+sounded normal [game, 2026-12-10, owner listening].
 
 ### 2. Shorter range (Lua)
 
@@ -65,6 +85,26 @@ mod does not watch the settings file while you play; it reads it on loads only.
 `tools/make_spec.py` multiplies `TimeBeforeRepeat` and `RepeatRandomBias` by 10 on the 74 repeating
 `EventPriorityDistance` rows (`TestPriorityData` excluded), or sets them to 600,000,000 ms for "once per area load".
 `tools/Build-NaturalChatter.ps1` applies the spec with DataBuilder and packs it with UnrealReZen.
+
+The same package moves three Costa del Sol attraction callers onto the passer-by range: the Run Wild attendant, the
+Wheelie attendant and the Costa del Amor tour guide. Their lines are ordinary `Field/2110-COSTT` PlannerEvent rows
+(`PV_COSTA_02_2200`, `_2405`, `PV_COSTA_03_0200`, `_0010` and `_0020`) but played with
+`Character/Common_Voice_Talk_Attenuation`, the main cast's asset, so the shorter range missed them [game turn 9]. Each
+row's `AttenuationOverride` goes from 0 to 5. In the exe's selector, 1 is the common asset, 2 to 4 and 6 to 7 the
+`common_pv_talk_*` assets, and 5 `Resident/Voice_Talk_Mob_Attenuation` [data: disassembly; the developers' Gongaga voice
+tests are named in the same order]. After the change both callers' lines logged the mob asset; Dokaccha's still did
+[game turn 9]. The Run Wild attendant's line reused in her Talk conversation is another row and keeps the game's range.
+
+An offline census then read every area's PlannerEvent, Action and State tables for other callers whose lines repeat
+(`data/barkers.json`, 734 rows in 12 tables). A row counts when its action loops back to the state that starts it, has
+a `FreeTalkLogRepeat` decline row, repeats on a timer, or is re-armed by its response area, and carries no story flag.
+Left out: one-off story lines and crowd lines with main-story line IDs, minigame commentary (Titov's tournament), the
+Gold Saucer PA (no speaker in the world) and lines already on the mob asset. 109 rows were on override 0 (most on the
+common asset), the other 625 on 3, 4, 6 or 7 (`common_pv_talk_*`, 20 to 55 m), all now 5. A Costa del Sol stall
+caller (`TK_COSTT_0265`, override 6) logged `common_pv_talk_Attenuation_02_short` before and the mob asset after
+[game, 2026-12-10]. Kalm, Under Junon and Cosmo Canyon loaded and played normally with their tables replaced; callers
+in the other areas were not visited. The package replaces those twelve tables whole, so another mod that edits one of
+them would clash with it.
 
 - x10: in Kalm the father-and-son line played on the first approach, then not again for 3.5 minutes of approaches
   every 30 to 40 s (vanilla: every approach). In Costa del Sol each passer-by line came back after about 97 s.
