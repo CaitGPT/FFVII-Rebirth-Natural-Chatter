@@ -1,0 +1,655 @@
+-- Natural Chatter: passers-by talk as the game has them, but at a natural level and distance (issue 764).
+--
+-- - The game measures a voice's distance from the camera. The mod puts that distance point on Cloud (the party leader),
+--   so turning the camera no longer makes a passer-by louder.
+-- - Passer-by voices get a shorter, steeper curve and a lower level against the main cast (settings.txt).
+-- - The longer cooldown between lines is in the data pak, not here (docs/HOW-IT-WORKS.md).
+--
+-- Main-cast and cutscene voices are never touched: only sounds from the game's passer-by voice folders are.
+--
+-- Pacing: audio components are noted as the game creates them (no searches). A tick runs every tick_ms while a
+-- passer-by voice plays and every 500 ms otherwise; each is one queued game-thread call.
+local MOD_DIR = package.path:match("([^;]*[\\/]NaturalChatter[\\/])[Ss]cripts[\\/]%?%.lua")
+    or (debug.getinfo(1, "S").source:match("^@(.*[\\/])[Ss]cripts[\\/]")) or ""
+package.path = MOD_DIR .. "Scripts/?.lua;" .. package.path
+
+local gate = require("game_thread_gate")
+local logic = require("logic")
+
+local function read_file(path)
+    local file = io.open(path, "r")
+    if not file then return nil end
+    local text = file:read("*a")
+    file:close()
+    return text
+end
+
+local settings = logic.parse_settings(read_file(MOD_DIR .. "settings.txt"))
+local log_file = nil
+local function log(line)
+    if not settings.log and not settings.probe and not settings.cost then return end
+    log_file = log_file or io.open(MOD_DIR .. "natural-chatter-log.txt", "a")
+    if log_file then
+        log_file:write(os.date("!%Y-%m-%dT%H:%M:%SZ "), string.format("%.2f ", os.clock()), line, "\n")
+        log_file:flush()
+    end
+end
+
+print(string.format("[NaturalChatter] loaded from %s; enabled=%s listener_on_player=%s own_curve=%s probe=%s\n",
+    MOD_DIR, tostring(settings.enabled), tostring(settings.listener_on_player), tostring(settings.own_curve),
+    tostring(settings.probe)))
+if not settings.enabled then return end
+
+local function safe(f, ...)
+    local ok, value = pcall(f, ...)
+    if ok then return value end
+    return nil
+end
+local function valid(object)
+    return object ~= nil and safe(function() return object:IsValid() end) == true
+end
+local function vec(v)
+    if v == nil then return nil end
+    local x, y, z = safe(function() return v.X end), safe(function() return v.Y end), safe(function() return v.Z end)
+    if type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then return nil end
+    return {x = x, y = y, z = z}
+end
+-- Names only of objects that are there: GetFName on an empty object (a sound with no owner hands one back from
+-- GetOwner) reads address 0x18 inside UE4SS and closes the game; pcall cannot catch it (turn 1, two crashes).
+local function full_name(object)
+    if not valid(object) then return "?" end
+    return safe(function() return object:GetFullName() end) or "?"
+end
+local function short_name(object)
+    if not valid(object) then return "-" end
+    return safe(function() return object:GetFName():ToString() end) or "?"
+end
+
+-- Runtime state. listener: "camera" (the game's), "player" (the whole listener on Cloud, facing the camera's way);
+-- probe only: "distance_only" (the engine's distance-point override), "far_full" (1 km up). curve: "off", "on", "mute" (probe only). asset: "settings", "vanilla", "tight", "mute".
+local state = {
+    controller = nil, pawn = nil, pawn_seen = false,
+    listener = settings.listener_on_player and "player" or "camera", listener_applied = nil,
+    curve = settings.own_curve and "on" or "off",
+    asset = "settings", asset_applied = nil, asset_object = nil, asset_vanilla = nil, asset_next_try = 0,
+    comps = {}, comp_count = 0, sound_kind = {},
+    playing = 0, dirty = true,
+}
+
+local ASSET_PATH = "/Game/Sound/Config/Attenuation/Resident/Voice_Talk_Mob_Attenuation.Voice_Talk_Mob_Attenuation"
+local MAX_COMPS = 1024
+
+-- Audio components as the game creates them: kept by address, looked at on the next tick (never during creation).
+local function note_component(object)
+    local address = safe(function() return object:GetAddress() end)
+    if not address or state.comps[address] then return end
+    if state.comp_count >= MAX_COMPS then
+        -- logging only: say so once, or a full list looks like silence (compat run, 2026-12-10)
+        if not state.comps_full_said then state.comps_full_said = true; log("voice log: " .. MAX_COMPS .. " components noted, no room for more") end
+        return
+    end
+    state.comps[address] = {object = object}
+    state.comp_count = state.comp_count + 1
+end
+-- Only when voices are followed one by one (own_curve, probe, log): the release default doesn't need it.
+local follow_voices = settings.own_curve or settings.probe or settings.log
+if follow_voices then
+    pcall(NotifyOnNewObject, "/Script/Engine.AudioComponent", note_component)
+    pcall(NotifyOnNewObject, "/Script/SQEXSEAD.SQEXSEADAudioComponent", note_component)
+end
+
+-- The controller from the game's own ClientRestart (title screen and every load).
+gate.start(log)
+pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function() end, function(self)
+    local controller = safe(function() return self:get() end)
+    if valid(controller) then state.controller = controller end
+    state.listener_applied = nil
+    state.asset_applied = nil
+    state.asset_next_try = 0
+    -- the range can be changed while the game runs: read it again at every load (a small file, once per load)
+    local fresh = logic.parse_settings(read_file(MOD_DIR .. "settings.txt"))
+    settings.range_m, settings.asset_inner_cm, settings.asset_falloff_cm =
+        fresh.range_m, fresh.asset_inner_cm, fresh.asset_falloff_cm
+    state.dirty = true
+    state.fast = nil   -- objects from before the load may be freed: full check first
+    if settings.probe then state.scan_at = os.clock() + 8 end
+end)
+
+local function current_pawn()
+    local controller = state.controller
+    if not valid(controller) then return nil end
+    local pawn = safe(function() return controller.Pawn end)
+    if not valid(pawn) then return nil end
+    -- Only a party character or what they ride: the title screen has a pawn too, and game calls there have crashed
+    -- the game (cookbook).
+    local class = safe(function() return pawn:GetClass():GetFName():ToString() end) or ""
+    if class:match("^PC%d%d%d%d") or class:match("^VE%d%d%d%d") then return pawn end
+    return nil
+end
+
+local function pawn_location(pawn)
+    return vec(safe(function() return pawn:K2_GetActorLocation() end))
+end
+local function camera_location()
+    local manager = safe(function() return state.controller.PlayerCameraManager end)
+    if not valid(manager) then return nil end
+    return vec(safe(function() return manager:GetCameraLocation() end))
+end
+
+-- The listener. The game's voices (SEAD) take their distance and panning from the whole listener; the engine's
+-- distance-only override does nothing for them (turn 1: moved 1 km up, lines played on). So "player" puts the whole
+-- listener on Cloud and turns it with the camera, refreshed every tick (200 ms), so sounds still pan with the screen.
+-- Only while the camera views Cloud and he is not in a cutscene; otherwise the game's own listener (the camera).
+local function clear_listener(why)
+    if not state.listener_on then return end
+    safe(function() state.controller:ClearAudioListenerOverride() end)
+    state.listener_on, state.listener_yaw, state.fast = nil, nil, nil
+    log("listener back on the camera (" .. why .. ")")
+end
+
+-- What the camera views. In the field it is a plain "CameraActor" (the game's follow camera; exporter cutscene.state,
+-- turn 2), or Cloud himself; a scene's camera is another class. Returns the camera manager, or nil and the class seen.
+local function camera_views(pawn)
+    local manager = safe(function() return state.controller.PlayerCameraManager end)
+    if not valid(manager) then return nil, "no camera manager" end
+    -- PlayerCameraManager.ViewTarget.Target: there is no GetViewTarget UFunction (exporter cutscene.lua)
+    local target = safe(function() return manager.ViewTarget.Target end)
+    if not valid(target) then return nil, "no view target" end
+    if safe(function() return target:GetAddress() end) == safe(function() return pawn:GetAddress() end) then return manager end
+    local class = safe(function() return target:GetClass():GetFName():ToString() end) or "?"
+    if class == "CameraActor" then return manager end
+    return nil, class
+end
+
+local function in_cutscene(pawn)
+    local anim = safe(function() return pawn.Mesh:GetAnimInstance() end)
+    return valid(anim) and safe(function() return anim.bPlayingCutScene end) == true
+end
+
+local steer, apply_other_listener
+local function apply_listener(pawn)
+    local controller = state.controller
+    if state.listener == "player" then
+        local manager, seen = camera_views(pawn)
+        if not manager then
+            if state.listener_why ~= seen then log("listener stays on the camera: view target " .. tostring(seen)) end
+            state.listener_why = seen
+            return clear_listener("view target " .. tostring(seen))
+        end
+        state.listener_why = nil
+        if in_cutscene(pawn) then return clear_listener("cutscene") end
+        local root = safe(function() return pawn.RootComponent end)
+        if settings.listener_test_camera then root = safe(function() return manager.RootComponent end) end
+        if not valid(root) then return clear_listener("no root") end
+        state.fast = {manager = manager, root = root, pawn = pawn, root_address = safe(function() return root:GetAddress() end)}
+        return steer(state.fast)
+    end
+    state.fast = nil
+    apply_other_listener(pawn)
+end
+
+-- Turn the listener on Cloud to the camera's yaw. Called every tick (200 ms) with the objects the last full check
+-- (every second) found, so a tick costs two rotation reads and, only when the camera turned, one call. Turn 4: 10 ticks
+-- a second with a full check each cost 4.5 ms/s of game thread, over the 2 ms/s budget.
+steer = function(f)
+    local controller, manager, root, root_address = state.controller, f.manager, f.root, f.root_address
+    do
+        local cam = safe(function() return manager:GetCameraRotation() end)
+        local own = safe(function() return root:K2_GetComponentRotation() end)
+        local cam_yaw, own_yaw = cam and safe(function() return cam.Yaw end), own and safe(function() return own.Yaw end)
+        if type(cam_yaw) ~= "number" or type(own_yaw) ~= "number" then return end
+        local yaw = (cam_yaw - own_yaw + 540) % 360 - 180
+        local z = state.listener_z or 0.0
+        if state.listener_on == root_address and state.listener_yaw and state.listener_on_z == z and math.abs((yaw - state.listener_yaw + 540) % 360 - 180) < settings.turn_step_deg then
+            return
+        end
+        -- Rotation is added to the component's own (UE: GetAudioListenerPosition), so this faces the camera's way.
+        local ok = pcall(function()
+            controller:SetAudioListenerOverride(root, {X = 0.0, Y = 0.0, Z = z}, {Pitch = 0.0, Yaw = yaw, Roll = 0.0})
+        end)
+        state.listener_on_z = z
+        if state.listener_on ~= root_address then log("listener on Cloud" .. (ok and "" or " (call failed)")) end
+        state.listener_on, state.listener_yaw = root_address, yaw
+        state.listener_turns = (state.listener_turns or 0) + 1
+        local t = os.clock()
+        if settings.probe and t - (state.listener_report or 0) >= 10 then
+            log(string.format("listener on Cloud: %d turns in the last %.0f s, facing %.0f from Cloud's yaw",
+                state.listener_turns, t - (state.listener_report or t), yaw))
+            state.listener_turns, state.listener_report = 0, t
+        end
+    end
+end
+
+apply_other_listener = function(pawn)
+    local controller = state.controller
+    -- camera, or a probe mode applied once
+    local key = state.listener .. ":" .. tostring(safe(function() return pawn:GetAddress() end))
+    if state.listener_applied == key then return end
+    local root = safe(function() return pawn.RootComponent end)
+    safe(function() controller:ClearAudioListenerOverride() end)
+    safe(function() controller:ClearAudioListenerAttenuationOverride() end)
+    state.listener_on, state.listener_yaw = nil, nil
+    local ok = true
+    if state.listener == "distance_only" and valid(root) then
+        ok = pcall(function() controller:SetAudioListenerAttenuationOverride(root, {X = 0.0, Y = 0.0, Z = 0.0}) end)
+    elseif state.listener == "far_full" and valid(root) then
+        -- probe only: the whole listener 1 km above Cloud; every sound that follows it goes silent
+        ok = pcall(function()
+            controller:SetAudioListenerOverride(root, {X = 0.0, Y = 0.0, Z = 100000.0}, {Pitch = 0.0, Yaw = 0.0, Roll = 0.0})
+        end)
+    end
+    state.listener_applied = key
+    log("listener " .. state.listener .. (ok and "" or " (call failed)"))
+end
+
+-- {inner cm, falloff cm, distance algorithm (0 linear, 4 natural sound), dB at the falloff's end (natural sound only)}
+local ASSET_PRESETS = {vanilla = true, tight = {150, 1000}, mute = {1, 1},
+    x2 = {150, 600, 0}, x3 = {100, 400, 0}, x2n = {150, 600, 4, -60.0}, x3n = {100, 400, 4, -60.0}}
+local function apply_asset(t)
+    if state.asset_applied == state.asset then return end
+    if not valid(state.asset_object) then
+        if t < state.asset_next_try then return end
+        state.asset_next_try = t + 10
+        -- whole-game-search ok: one StaticFindObject by path, at most once per 10 s until found, then cached.
+        state.asset_object = safe(StaticFindObject, ASSET_PATH)
+        if not valid(state.asset_object) then
+            state.asset_object = nil
+            log("mob attenuation asset not loaded yet")
+            return
+        end
+    end
+    local att = safe(function() return state.asset_object.Attenuation end)
+    if not att then return end
+    if not state.asset_vanilla then
+        state.asset_vanilla = {
+            inner = safe(function() return att.AttenuationShapeExtents.X end),
+            falloff = safe(function() return att.FalloffDistance end),
+            shape = safe(function() return att.AttenuationShape end),
+            algorithm = safe(function() return att.DistanceAlgorithm end),
+            dbmax = safe(function() return att.dBAttenuationAtMax end),
+            falloff_mode = safe(function() return att.FalloffMode end),
+            sead = safe(function() return att.bEnableSQEXSEADVolumeAttenuate end),
+            attenuate = safe(function() return att.bAttenuate end),
+        }
+        local v = state.asset_vanilla
+        log(string.format("mob attenuation asset: inner %s falloff %s shape %s algorithm %s sead %s attenuate %s",
+            tostring(v.inner), tostring(v.falloff), tostring(v.shape), tostring(v.algorithm), tostring(v.sead),
+            tostring(v.attenuate)))
+    end
+    local v = state.asset_vanilla
+    local inner, falloff, algorithm, dbmax, mode = v.inner, v.falloff, v.algorithm, v.dbmax, v.falloff_mode
+    if state.asset == "settings" then
+        local want_inner, want_falloff = logic.asset_range(settings)
+        if want_inner >= 0 then inner = want_inner end
+        if want_falloff >= 0 then falloff = want_falloff end
+    elseif type(ASSET_PRESETS[state.asset]) == "table" then
+        local pr = ASSET_PRESETS[state.asset]
+        inner, falloff = pr[1], pr[2]
+        if pr[3] then algorithm = pr[3] end
+        if pr[4] then dbmax, mode = pr[4], 1 end -- natural sound: silent beyond the falloff's end
+    end
+    local ok = pcall(function()
+        att.AttenuationShapeExtents.X = inner
+        att.FalloffDistance = falloff
+        if algorithm ~= nil then att.DistanceAlgorithm = algorithm end
+        if dbmax ~= nil then att.dBAttenuationAtMax = dbmax end
+        if mode ~= nil then att.FalloffMode = mode end
+    end)
+    state.asset_applied = state.asset
+    log(string.format("mob attenuation asset set: %s inner %s falloff %s algorithm %s dB %s%s", state.asset, tostring(inner),
+        tostring(falloff), tostring(safe(function() return att.DistanceAlgorithm end)),
+        tostring(safe(function() return att.dBAttenuationAtMax end)), ok and "" or " (write failed)"))
+end
+
+local function sound_kind(sound)
+    local address = safe(function() return sound:GetAddress() end)
+    if not address then return "other", "?" end
+    local known = state.sound_kind[address]
+    if known then return known.kind, known.name end
+    local path = full_name(sound)
+    local entry = {kind = logic.classify(path), name = path:match("([^/%.]+)$") or path}
+    state.sound_kind[address] = entry
+    return entry.kind, entry.name
+end
+
+local function comp_location(object)
+    return vec(safe(function() return object:K2_GetComponentLocation() end))
+end
+
+-- One pass over the noted components: drop the dead, follow voices, set passer-by levels. Every component is looked
+-- at twice a second at most; between those passes only the ones playing a voice are.
+local last_full = -1
+local function update_voices(t, pawn)
+    local here = pawn_location(pawn)
+    local camera = nil
+    local playing = 0
+    local full = t - last_full >= 0.5
+    if full then last_full = t end
+    for address, entry in pairs(state.comps) do
+        local object = entry.object
+        if not entry.on and (not full or (entry.next_look or 0) > t) then
+            -- skipped: a component last seen holding no voice is looked at again after 3 s
+        elseif not valid(object) then
+            if entry.on then
+                log(string.format("voice gone %s %s %.1f s", entry.kind or "?", entry.name or "?", t - (entry.started or t)))
+            end
+            state.comps[address] = nil
+            state.comp_count = state.comp_count - 1
+        else
+            local sound = safe(function() return object.Sound end)
+            local kind, name = "other", nil
+            if valid(sound) then kind, name = sound_kind(sound) end
+            if kind == "other" then
+                if entry.on then entry.on = nil end
+                entry.next_look = t + 3
+            else
+                local on = safe(function() return object:IsPlaying() end) == true
+                if on and (not entry.on or entry.name ~= name) then
+                    entry.on, entry.name, entry.kind, entry.started, entry.last_gain = true, name, kind, t, nil
+                    if settings.probe and kind == "mob" and name and name:find("CARDG_QST", 1, true) then
+                        local snd = safe(function() return object.Sound end)
+                        local full = snd and safe(function() return snd:GetFullName() end) or ""
+                        -- the demo's own replays show up here too, some without a sound: keep the last line that has one
+                        if valid(snd) then state.demo = {object = object, name = name, sound = snd, path = full:match("^%S+%s+(.+)$"),
+                            att = safe(function() return object.AttenuationSettings end), where = comp_location(object)} end
+                    end
+                    if settings.probe or settings.log then
+                        local where = comp_location(object)
+                        camera = camera or camera_location()
+                        log(string.format("voice start %s %s pawn %.0f cm camera %.0f cm at %s listener %s curve %s asset %s att %s",
+                            kind, name, logic.distance(where, here), logic.distance(where, camera),
+                            where and string.format("%.0f,%.0f,%.0f", where.x, where.y, where.z) or "?",
+                            state.listener, state.curve, state.asset,
+                            short_name(safe(function() return object.AttenuationSettings end))))
+                    end
+                elseif not on and entry.on then
+                    log(string.format("voice end %s %s %.1f s", entry.kind or "?", entry.name or "?", t - (entry.started or t)))
+                    entry.on = nil
+                end
+                if on then
+                    playing = playing + 1
+                    if kind == "mob" then
+                        local gain = 1.0
+                        if state.curve == "on" then
+                            gain = logic.gain(logic.distance(comp_location(object), here), settings)
+                        elseif state.curve == "mute" then
+                            gain = 0.0
+                        end
+                        if entry.last_gain == nil or math.abs(gain - entry.last_gain) > 0.01 then
+                            pcall(function() object:SetVolumeMultiplier(gain) end)
+                            entry.last_gain = gain
+                        end
+                    end
+                end
+            end
+        end
+    end
+    state.playing = playing
+end
+
+local scan_components, talklog_probe
+local function tick()
+    local t = os.clock()
+    local f = state.fast
+    if f and t < (state.next_full or 0) then
+        -- between full checks: only turn the listener with the camera (game-thread cost, turn 4)
+        if valid(f.root) and valid(f.manager) then
+            steer(f)
+            if follow_voices then update_voices(t, f.pawn) end
+            return
+        end
+        state.fast = nil
+    end
+    state.next_full = t + 1.0
+    local pawn = current_pawn()
+    if not pawn then return clear_listener("no party pawn") end
+    if state.scan_at and t >= state.scan_at and scan_components then
+        -- probe only: the new-object notice missed components on some loads (turn 1: 128 of 438)
+        state.scan_at = nil
+        scan_components()
+        if talklog_probe then talklog_probe() end
+    end
+    state.pawn_seen = true
+    apply_listener(pawn)
+    apply_asset(t)
+    if follow_voices then update_voices(t, pawn) end
+end
+
+-- Probe keys (settings probe = 1): Ctrl+Shift+F5..F11, each logged with the time so a meter reading can be matched.
+if settings.probe then
+    local function key(name, fn)
+        pcall(RegisterKeyBind, Key[name], {ModifierKey.CONTROL, ModifierKey.SHIFT}, function()
+            gate.run(function() local ok, err = pcall(fn) if not ok then log("key " .. name .. " error " .. tostring(err)) end end)
+        end)
+    end
+    local function cycle(list, value)
+        for i, v in ipairs(list) do if v == value then return list[i % #list + 1] end end
+        return list[1]
+    end
+    key("F5", function()
+        local pawn = current_pawn()
+        local here, camera = pawn and pawn_location(pawn), camera_location()
+        log(string.format("status listener %s curve %s asset %s comps %d playing %d", state.listener, state.curve,
+            state.asset, state.comp_count, state.playing))
+        for _, entry in pairs(state.comps) do
+            if entry.on and valid(entry.object) then
+                local o = entry.object
+                local where = comp_location(o)
+                log(string.format("  %s %s %s pawn %.0f camera %.0f vol %s override %s att %s owner %s", entry.kind,
+                    entry.name, short_name(safe(function() return o:GetClass() end)), logic.distance(where, here),
+                    logic.distance(where, camera), tostring(safe(function() return o.VolumeMultiplier end)),
+                    tostring(safe(function() return o.bOverrideAttenuation end)),
+                    short_name(safe(function() return o.AttenuationSettings end)),
+                    short_name(safe(function() return o:GetOwner() end))))
+            end
+        end
+    end)
+    key("F9", function()
+        local c = state.controller
+        local r = safe(function() return c:GetControlRotation() end)
+        if not r then log("camera turn: no control rotation") return end
+        local pitch, yaw = safe(function() return r.Pitch end) or 0, safe(function() return r.Yaw end) or 0
+        local ok = pcall(function() c:SetControlRotation({Pitch = pitch, Yaw = yaw + 180.0, Roll = 0.0}) end)
+        log(string.format("camera turn from yaw %.1f%s", yaw, ok and "" or " (failed)"))
+    end)
+    key("F10", function()
+        local pawn = current_pawn()
+        local here, camera = pawn and pawn_location(pawn), camera_location()
+        log(string.format("mark pawn %s camera %s", here and string.format("%.0f,%.0f,%.0f", here.x, here.y, here.z) or "?",
+            camera and string.format("%.0f,%.0f,%.0f", camera.x, camera.y, camera.z) or "?"))
+    end)
+    scan_components = function()
+        -- whole-game-search ok: probe builds only, on a key press or once 8 s after a load; never in a release.
+        local found = safe(FindAllOf, "AudioComponent") or {}
+        local before = state.comp_count
+        for _, o in ipairs(found) do note_component(o) end
+        log(string.format("scan: %d audio components, %d new", #found, state.comp_count - before))
+    end
+    -- (F11 was a manual component scan; the scan still runs by itself 8 s after each load)
+
+    -- Chat log probe (turn 8): which calls add a passer-by line to the chat log, and can a line be hidden?
+    local talklog_hooked = false
+    local function arg_text(x)
+        local v = safe(function() return x:get() end)
+        if type(v) ~= "userdata" then return tostring(v) end
+        return safe(function() return v:ToString() end) or (valid(v) and full_name(v)) or tostring(v)
+    end
+    talklog_probe = function()
+        -- whole-game-search ok: probe builds only, once 8 s after a load
+        local w = safe(FindFirstOf, "TalkLogs_C")
+        local cls = valid(w) and safe(function() return w:GetClass():GetFullName() end) or nil
+        log("talklog widget " .. (valid(w) and full_name(w) or "none") .. " class " .. tostring(cls))
+        if talklog_hooked then return end
+        talklog_hooked = true
+        local hooks = {"/Script/EndGame.EndMenuAPI:AddTalkLogByTextId", "/Script/EndGame.EndMessageLogs:AddMessage",
+            "/Script/EndGame.EndMenuAPI:ShowTalkLogs", "/Script/EndGame.EndMenuAPI:HideTalkLogs"}
+        local path = cls and cls:match("%s(%S+)$")
+        if path then table.insert(hooks, path .. ":On_Log_Messages_SetupContent_0") end
+        for _, h in ipairs(hooks) do
+            local short = h:match("([^:%.]+)$")
+            local ok, err = pcall(RegisterHook, h, function(self, a, b, c)
+                log(string.format("talklog call %s %s | %s | %s", short, arg_text(a), arg_text(b), arg_text(c)))
+            end)
+            log("talklog hook " .. h .. (ok and " registered" or (" failed " .. tostring(err))))
+        end
+    end
+    -- F8: list the chat log's cells (text, visibility, opacity); F6: collapse every cell, or put them back
+    local function cells()
+        -- whole-game-search ok: probe key only
+        return safe(FindAllOf, "TalkLogs_Cell_C") or {}
+    end
+    key("F8", function()
+        local list = cells()
+        log(string.format("talklog cells %d", #list))
+        for _, c in ipairs(list) do
+            local text = safe(function() return c.Message.Text:ToString() end) or safe(function() return c.Message:GetString() end)
+            log(string.format("  cell %s vis %s opacity %s text %s", short_name(c), tostring(safe(function() return c:GetVisibility() end)),
+                tostring(safe(function() return c:GetRenderOpacity() end)), tostring(text)))
+        end
+    end)
+    state.hidden_cells = {}
+    key("F6", function()
+        local list, n = cells(), 0
+        if next(state.hidden_cells) == nil then
+            for _, c in ipairs(list) do
+                local a = safe(function() return c:GetAddress() end)
+                local v = safe(function() return c:GetVisibility() end)
+                if a and v then state.hidden_cells[a] = v; pcall(function() c:SetVisibility(1) end); n = n + 1 end
+            end
+            log("talklog collapsed " .. n .. " cells")
+        else
+            for _, c in ipairs(list) do
+                local a = safe(function() return c:GetAddress() end)
+                if a and state.hidden_cells[a] then pcall(function() c:SetVisibility(state.hidden_cells[a]) end); n = n + 1 end
+            end
+            state.hidden_cells = {}
+            log("talklog restored " .. n .. " cells")
+        end
+    end)
+
+    -- Demo modes (probe only): Ctrl+Shift+F1 the game's range, camera listener; with the listener on Cloud, F2 twice as
+    -- steep as the first release candidate (full to 1.5 m, silent at 7.5 m), F11 three times (1 m, 5 m), F4 and F7 the same
+    -- two on the natural-sound curve. Not F3: Shift+F3 opens the Epic Games overlay, which then takes the game's input.
+    local function set_mode(name, asset, listener, z)
+        state.asset, state.asset_applied = asset, nil
+        apply_asset(os.clock())
+        state.listener_z = z
+        if state.listener ~= listener then
+            clear_listener("probe mode")
+            state.listener, state.listener_applied = listener, nil
+        end
+        local pawn = current_pawn()
+        if pawn then apply_listener(pawn) end
+        log(string.format("mode %s: asset %s listener %s z %.0f", name, asset, listener, z))
+    end
+    key("F1", function() set_mode("game-range", "vanilla", "camera", 0.0) end)
+    key("F2", function() set_mode("x2", "x2", "player", 0.0) end)
+    key("F11", function() set_mode("x3", "x3", "player", 0.0) end)
+    key("F4", function() set_mode("x2-natural", "x2n", "player", 0.0) end)
+    key("F7", function() set_mode("x3-natural", "x3n", "player", 0.0) end)
+    -- Ctrl+Shift+F12: play the remembered Queen's Blood caller's line again from where he stands
+    key("F12", function()
+        local d = state.demo
+        if not d then log("demo: no line remembered yet") return end
+        local pawn = current_pawn()
+        local here, camera = pawn and pawn_location(pawn), camera_location()
+        -- The voice system ignores UAudioComponent:Play() (turn 7: "ok", no sound). Its own statics play a sound at a point
+        -- with the attenuation asset, as the game's voices are.
+        local how, ok = "sead", false
+        if not (d.sound and valid(d.sound)) and d.path then
+            -- the game unloads the line a few minutes after it played: load it again by its asset path
+            d.sound = safe(function() return StaticFindObject(d.path) end)
+            if not (d.sound and valid(d.sound)) then
+                pcall(LoadAsset, d.path)
+                d.sound = safe(function() return StaticFindObject(d.path) end)
+                how = "sead reloaded"
+            end
+        end
+        if d.sound and valid(d.sound) and d.where then
+            ok = pcall(function()
+                local sead = StaticFindObject("/Script/SQEXSEAD.Default__SQEXSEADStatics")
+                local comp = sead:SpawnSoundAtLocation(pawn, d.sound, {X = d.where.x, Y = d.where.y, Z = d.where.z}, 0, 0.0, 0, 0.0,
+                    0, {Pitch = 0.0, Yaw = 0.0, Roll = 0.0}, false, false, 1.0, 1.0, 0.0, d.att, nil, false, false, 1.0, 0, 0)
+                how = how .. " " .. (valid(comp) and "component" or "no component")
+                -- not auto-destroyed: the last component keeps the line referenced, so the game doesn't unload it
+                -- between plays (it did after a few minutes, and loading it again by path failed)
+                if valid(comp) then d.keep = comp end
+            end)
+        else
+            how = "sound gone " .. tostring(d.path)
+        end
+        log(string.format("demo play %s %s %s pawn %.0f cm camera %.0f cm listener %s z %.0f asset %s", d.name, how,
+            ok and "ok" or "FAILED", logic.distance(d.where, here), logic.distance(d.where, camera), state.listener,
+            state.listener_z or 0, state.asset))
+    end)
+end
+
+local busy = false
+local idle = 0
+local cost = {n = 0, ms = 0, max = 0, since = os.clock()}
+LoopAsync(settings.tick_ms, function()
+    idle = idle + 1
+    local every = (state.playing > 0 or state.listener == "player") and 1 or math.max(1, math.floor(500 / settings.tick_ms))
+    if busy and os.clock() - busy > 5 then
+        -- a queued tick that never ran (a load can drop the queue): don't wait on it for ever
+        log("tick queued 5 s ago never ran; queuing again")
+        busy = false
+    end
+    if not busy and idle >= every and gate.is_ready() then
+        idle = 0
+        -- Marked busy before queuing: the game thread can run the tick before gate.run returns, and setting busy from
+        -- its return value afterwards left it set for good (turn 1: ticks stopped after a minute).
+        busy = os.clock()
+        local queued = gate.run(function()
+            local t0 = settings.cost and os.clock()
+            local ok, err = pcall(tick)
+            if t0 then
+                local ms = (os.clock() - t0) * 1000
+                cost.n, cost.ms, cost.max = cost.n + 1, cost.ms + ms, math.max(cost.max, ms)
+                if os.clock() - cost.since >= 30 then
+                    local span = os.clock() - cost.since
+                    log(string.format("cost: %d ticks in %.0f s, %.1f ms game thread (%.2f ms/s), longest %.1f ms, listener %s",
+                        cost.n, span, cost.ms, cost.ms / span, cost.max, state.listener))
+                    cost.n, cost.ms, cost.max, cost.since = 0, 0, 0, os.clock()
+                end
+            end
+            busy = false
+            if not ok then log("tick error " .. tostring(err)) end
+        end)
+        if not queued then busy = false end
+    end
+    return false
+end)
+
+-- Ctrl+Shift+V (range_key): the next range, saved to settings.txt (so loads keep it), applied at once and shown in the
+-- game's message log. The key callback isn't on the game thread: the file is written here, the game is touched there.
+local menu_api = nil
+local function show_notice(text)
+    -- The game's own right-side message log (where "The elevator is broken." shows), plain text, no icon.
+    -- One StaticFindObject of a class default object, kept for the session.
+    if not valid(menu_api) then menu_api = safe(StaticFindObject, "/Script/EndGame.Default__EndMenuAPI") end
+    if not valid(menu_api) then log("no menu API for: " .. text) return end
+    local ok = pcall(function() menu_api:AddMessageLog_AnyThread(0, text, 0, 0, 0) end)
+    log("notice " .. text .. (ok and "" or " (call failed)"))
+end
+
+if settings.range_key ~= "" and Key[settings.range_key] then
+    local ok, err = pcall(RegisterKeyBind, Key[settings.range_key], {ModifierKey.CONTROL, ModifierKey.SHIFT}, function()
+        local value = logic.next_range(settings.range_steps, settings.range_m)
+        settings.range_m = value
+        local path = MOD_DIR .. "settings.txt"
+        local text = read_file(path)
+        if text then
+            local file = io.open(path, "w")
+            if file then file:write(logic.set_range_in_text(text, value)) file:close() end
+        end
+        log("range key: range_m " .. tostring(value))
+        gate.run(function()
+            state.asset_applied = nil
+            state.asset_next_try = 0
+            pcall(apply_asset, os.clock())
+            pcall(show_notice, logic.range_notice(value))
+        end)
+    end)
+    if not ok then log("range key not registered: " .. tostring(err)) end
+end

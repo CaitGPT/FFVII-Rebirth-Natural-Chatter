@@ -1,0 +1,180 @@
+# How Natural Chatter works
+
+Facts are tagged **[data]** (read from the game's tables), **[game]** (seen in the game, with the turn it was seen)
+or **[guess]**. Our table census and the game evidence (logs, recordings) are kept outside this repo, because they
+quote game text. "Turn" is one of our test sessions in the running game.
+
+## How we measured
+
+OBS's audio capture read silence during these tests, so every level comes from the game's own Windows audio session:
+a Core Audio peak meter (`SessionPeak.ps1`, 20 samples a second) with music, sound effects and songs at 0 so only
+voices play. One "cycle" teleports Cloud away (allowed only to place a mod test), routes back to a fixed spot, and
+meters for 30 to 40 s. Spots: Kalm, Ned's Queen's Blood deck and the square beside it (library saves `b5c4a927e199`,
+`0bace96ada7d`); Costa del Sol in front of Dokaccha (`c08680a1092b`). The mod's log (`log = 1`) names each voice as it
+starts, with its distance from Cloud and from the camera.
+
+## What the game does
+
+- Passer-by lines are 3D voices on SQEX SEAD audio components. Their assets sit under `Voice/<lang>/Field/.../NPC_`,
+  crowd reactions under `Character/Mob/`, Queen's Blood call-outs under `Resident/CardGame/`, Costa del Sol barkers
+  under `MeetupQuest/`. Main-cast field lines are under `PV_`, cutscenes under `Cut/`. [data, game turn 1]
+- All of these passer-by kinds use one attenuation asset, `Resident/Voice_Talk_Mob_Attenuation`: full volume to 5 m,
+  silent at 25 m. Writing its distances at runtime takes effect from the next line's first syllable. [game turn 1]
+- The listener is the camera. SEAD reads the whole UE listener transform: moving the listener 1 km up silenced every
+  voice. `SetAudioListenerAttenuationOverride`, which moves only the distance point, does nothing for SEAD. [game turn 1]
+- A passer-by starts its line when Cloud enters its response area (mostly 4 m). Repeats are governed by the line's
+  `EventPriorityDistance` row: `TimeBeforeRepeat` (most lines 8 s, plus up to 3 s at random) and `RepeatDist`. 2,416
+  actions share one row, `priDistTown_eclTypeFreeTalkLogRepeat`. [data]
+- When a line plays the first time after a load varies a lot. The Kalm father-and-son line played 15 s after one
+  load, and 2.5 to 6 minutes after others, with no package installed. Each approach before then got a crowd reaction
+  from the same boy instead. [game turn 3]
+
+## What the mod does
+
+### 1. Listener on Cloud (Lua; on by default since turn 8, see Smoothness)
+
+Once a second on the game thread (and after each load): if there is a party pawn, the camera's view target is that pawn or the field's
+`CameraActor`, and the pawn is not in a cutscene (`AnimInstance.bPlayingCutScene`), the mod calls
+`SetAudioListenerOverride(Cloud's root, no offset, yaw)`. The yaw is the camera's yaw minus Cloud's, because UE adds
+the override rotation to the component's rotation. So distance is measured from Cloud while left and right still
+follow the screen. Otherwise it calls `ClearAudioListenerOverride` and the game's listener is back. Every 200 ms in between it
+re-reads the two yaws and calls again only when the result moved 2 degrees or more (see Cost).
+
+In the field the view target is a `CameraActor`, not the pawn; the first build waited for the pawn and never engaged
+[game turn 2]. During a conversation with Ned the party pawn is gone, so the listener stays on the camera from the
+start of the talk to the end of the challenge prompt, and returns to Cloud as the field comes back [game turn 3].
+
+### 2. Shorter range (Lua)
+
+After each load the mod sets the attenuation asset's inner radius and fall-off from `range_m` (default 10: full volume
+to 2 m, silent from 10 m), reading that setting again at every load. The game's voice system fades passer-by voices in
+a straight line between the two distances whatever curve the asset names: a "natural sound" curve gave the same
+levels as linear. Story lines spoken in the field (Priscilla's call for help in Under Junon) use
+`Common_Voice_Talk_Attenuation`, which the mod leaves alone. Advanced: `asset_inner_cm` and `asset_falloff_cm`.
+
+Ctrl+Shift+V (`range_key`, `range_steps`) moves `range_m` to the next step, writes it into `settings.txt` from the key
+handler (not the game thread), then on the game thread sets the asset again and calls the game's own
+`EndMenuAPI.AddMessageLog_AnyThread` (no icon, default colour) to show the new range in the right-side message log.
+Writing to the `EndMessageLogs` widget directly (`AddMessage`) added nothing visible: the game opens that panel itself.
+
+A file check from the game loop can stall a frame on this PC (a small read or stat sometimes takes 10-70 ms), so the
+mod does not watch the settings file while you play; it reads it on loads only.
+
+### 3. Fewer repeats (data package)
+
+`tools/make_spec.py` multiplies `TimeBeforeRepeat` and `RepeatRandomBias` by 10 on the 74 repeating
+`EventPriorityDistance` rows (`TestPriorityData` excluded), or sets them to 600,000,000 ms for "once per area load".
+`tools/Build-NaturalChatter.ps1` applies the spec with DataBuilder and packs it with UnrealReZen.
+
+- x10: in Kalm the father-and-son line played on the first approach, then not again for 3.5 minutes of approaches
+  every 30 to 40 s (vanilla: every approach). In Costa del Sol each passer-by line came back after about 97 s.
+  [game turn 3]
+- once: over three walk-ups nothing repeated; reloading the area re-armed the lines. [game turn 2]
+- Both loaded and played beside Junon Colosseum's package, Biome Randomizer, No Popups and the test rig's other
+  mods. [game turns 2, 3]
+- Left out of the release: the `-duck` variants also set the `AutoTalk_Log` priority rows from `Default` to `LogOff`
+  against subtitled main-cast talk (LiveEvent, PlanEvent_Subtitle, PlanLive_Subtitle). In the game's
+  `EventPriorityChange`, `LogOff` hides the passer-by's subtitle and probably lowers its voice to
+  `Talk_LogOff_Vol_Rate` (0.1) while the party talks. They load, but we found no saved spot where party banter and
+  passers-by overlap, so their effect is unmeasured. [data; effect a guess]
+
+## Dead ends
+
+- **An "Overhear" prompt** (the issue's first idea: silence chatter, play a line on a button press). We
+  dropped the prompt; the research is in the census.
+- **A per-voice volume curve** (`own_curve`, off by default). `SetVolumeMultiplier` works on SEAD voices, but a line
+  already playing when the mod first sees it keeps full volume for up to 4 s, and the new-object notice missed 128 of
+  438 audio components on one load. [game turn 1]
+- **Holding back repeats in Lua** instead of the data package. Turn 2 made it look as if the data cooldown blocked the
+  Kalm pair's first play, so we tried muting repeats per voice. Each held-back line still leaked 0.2 to 0.5 s, the
+  game sets a line on its component and starts it in the same moment so nothing can mute it earlier, and catching
+  missed components needed a 200 ms scan after each load. Turn 3 showed the data package never blocked the pair: the
+  game's own first play is just slow. Removed.
+- **Turning the camera from Lua** to test panning: `SetControlRotation` does not move this game's camera.
+
+## Balance against the main cast
+
+Peak level of each line, voices only (music, sound effects and songs at 0, voices at 10), from the game's own audio
+session. [game turns 1, 3, 4, 6]
+
+| Voices | Distance from Cloud | Peak per line |
+|---|---|---|
+| Party banter, Mythril Mine (11 lines) | 0.7 to 14 m | -10.7 to -14.1 dBFS, median -11.6 |
+| Passers-by and Ned, Kalm, no mod | 5 to 14 m | -8.1 to -13.0 dBFS; 10 to 14 m: -8.1 to -10.5 |
+| Passers-by, Kalm and Costa del Sol, with the mod | 1.7 to 5.6 m | -11.0 to -15.9 dBFS |
+| Same, with the mod | 12 to 18 m | -15.1 to -30.5 dBFS |
+| Party banter, Mythril Mine (11 lines), turn 6 default | camera 2 to 18 m | -10.1 to -12.9 dBFS, median -11.5 |
+| Ned (Kalm) and Dokaccha (Costa del Sol), turn 6 default | camera 6 to 10 m | -14.5 to -16.7 dBFS |
+| Passers-by, Costa del Sol, turn 6 default | camera 8.5 m; 14.6 m | -16.4; -28.5 dBFS |
+
+The first two "with the mod" rows had the listener on Cloud, as the current default does. The turn 6 default rows
+(listener on the camera, shorter range, game turn 6; distances from the camera) put the loudest passer-by 1.6 dB
+under the quietest party line and about 4 dB under the party's median. Lines that play on the sound-effects volume
+(crowd murmurs, `VO_M*0000_00_*_Standard_voice_*`) are left out. Party banter barely changes with distance. Without the mod a passer-by 10 m away was louder than the party; with it
+a passer-by at arm's length is about level with the party, and one across the square is well below it. The same
+Kalm lines (`KALMT_NPC_10_0200_8200..8300`) peaked at -8 to -10.5 dBFS from 10 to 11 m without the mod and -14 to
+-15 dBFS from 3 to 4 m with it.
+
+Left and right: the meter reads music equally in both channels (-17.5 and -18 dBFS), and the session's channel
+volumes are equal. Voices lean left at the Kalm deck and slightly right in Costa del Sol, so they pan by where the
+speaker stands. [game turn 4]
+
+## Cost
+
+Measured with `perf_window.py` at the Kalm deck (`b5c4a927e199`), 60 s standing and 75 s of walk-ups, and with the
+mod's own counter (`cost = 1` logs its game-thread time every 30 s). [game turn 4]
+
+| Build | Game thread | Longest update | fps standing / walking |
+|---|---|---|---|
+| No mod | - | - | 30.0 / 27.0 |
+| 10 updates a second, full check each | 4.4 to 4.7 ms/s | 5 ms | 29.4 / 25.2 |
+| 10 a second, full check twice a second | 2.7 to 3.6 ms/s | 5 ms | 29.0 / 25.1 |
+| **5 a second, full check once a second (current)** | **1.1 to 2.0 ms/s** | **3 ms** | **29.9 / 25.8** |
+
+The two rotation reads (`GetCameraRotation`, `K2_GetComponentRotation`) cost about 0.3 ms per update, so the rate
+sets the cost. Between full checks an update only turns the listener with the camera; the full check (party pawn,
+view target, cutscene flag, attenuation asset) runs once a second and after each load. So the listener can lag a
+camera turn by up to 0.2 s, and the hand-back to the camera can take up to 1 s. No whole-game searches; voices are only
+followed one by one when `own_curve`, `probe` or `log` is on. The walking windows with the mod showed 6 to 14 frames
+a minute over 50 ms and the one without it none; the mod's own longest update was 3 to 5 ms, so those frames are not
+its updates, but we have not found their cause.
+
+## Smoothness while walking (turn 5)
+
+Turn 4's walk windows showed 6 to 14 frames a minute over 50 ms with the mod and none without it. Turn 5 split it.
+Each row is one run; "route fps" and "over 50 ms" count only the seconds spent walking (`turn5\walk2.py`: teleport to
+the start, route about 75 m to Dokaccha, ten times; `turn5\walk.py`: a route-only loop in the Kalm plaza).
+
+| Place | Build | Route fps | Frames over 50 ms a minute |
+|---|---|---|---|
+| Kalm loop | no mod | 27.2 | 1.0 |
+| Kalm loop | Lua + x10 package (listener on Cloud) | 24.9 | 3.3 |
+| Kalm loop | Lua alone (listener on Cloud) | 24.2 | 3.3 |
+| Costa del Sol | no mod | 24.6 | 11.4 |
+| Costa del Sol | Lua, listener on Cloud, never re-turned | 22.5 | 15.3 |
+| Costa del Sol | Lua, listener off | 27.9 | 4.5 |
+| Costa del Sol | Lua, the same override attached to the camera | 27.5 | 4.5 |
+
+- The data package is not the cause: the Lua alone does the same.
+- The calls are not the cause: the listener override attached to the camera, with the same rotation reads and
+  updates, matches the listener-off run, and a listener on Cloud that is never re-turned is still slow.
+- So the cost comes with where the listener stands. With it at Cloud the game does more work each frame while
+  walking: GPU busy fell from 98.6 % to 88.7-91.6 % in the Kalm loop and was lowest (73.8 %) in the
+  listener-on-Cloud run in Costa del Sol (vanilla 78.0 %, listener off 86.2 %, camera 88.0 %), so the CPU holds frames
+  back. We have not found what
+  that work is [guess: sounds near Cloud that the camera's distance had culled, or the game's own use of the listener
+  position].
+- Same-build runs vary by a few fps (the vanilla runs in Kalm and Costa del Sol differ from the listener-off runs by
+  more than the mod could explain), so the listener-off rows read as "no worse than vanilla", not better. Every
+  listener-on-Cloud run, in both towns and in turn 4, was slower than every run without it at the same place.
+
+Turn 6 default: `listener_on_player = 0`. The shorter range and the cooldown package stay on; they cost
+nothing measurable. A cheaper way to measure distance from Cloud (a listener between the camera and Cloud, or at
+Cloud's position but camera height) is untested.
+
+Turn 8 retest, one game session, alternating blocks of five walks: listener on Cloud 28.0 fps (median), at head
+height 27.6, on the camera 27.5, so no measurable cost. The turn 5 runs were in separate launches with other mods
+installed; that setup has not been re-run. Since turn 8 the default is `listener_on_player = 1`.
+
+Harness note: from about 03:30Z the route walker's last step in the Kalm plaza failed with
+`topology_not_captured_here` in every launch, with or without the mod; Costa del Sol routes were fine.

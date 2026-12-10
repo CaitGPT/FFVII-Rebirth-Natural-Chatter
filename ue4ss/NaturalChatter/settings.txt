@@ -1,0 +1,39 @@
+# Natural Chatter settings. Lines starting with # are ignored. Distances in centimetres (100 cm = 1 m).
+# range_m takes effect at the next load (a save, fast travel, a door), or at once with Ctrl+Shift+V; the rest when
+# the game starts.
+enabled = 1
+
+# 1: the game hears from where Cloud stands (or whoever you control), facing the way the camera looks, so a
+# passer-by's loudness follows how far they are from Cloud, not from the camera. In conversations, cutscenes and loads
+# the game's own listener is kept. 0 = the game's own listener, the camera, a few metres behind Cloud (with the short
+# range below, people right beside Cloud would then sound distant).
+listener_on_player = 1
+
+# How far passers-by can be heard, in metres from you. They are at full volume within a fifth of this distance and
+# fade evenly to silence at it. 10 = full to 2 m, silent from 10 m. Try 7.5 for quieter towns, 12.5 or 15 for livelier
+# ones. 0 = the game's own range (full to 5 m, silent from 25 m, measured from the camera).
+range_m = 10
+
+# Ctrl+Shift+ this key steps range_m through range_steps in the game (0 = the game's range), applies it at once and
+# saves it here. Leave range_key empty for no key. (asset_inner_cm / asset_falloff_cm below, if set, win.)
+range_key = V
+range_steps = 7.5 10 12.5 15 0
+
+# Advanced: the range in centimetres, full volume up to asset_inner_cm, then fading to silence over asset_falloff_cm
+# more. -1 = from range_m. Only the distances count: the game's voice system fades in a straight line.
+asset_inner_cm = -1
+asset_falloff_cm = -1
+
+# Optional: a second, per-voice curve (full within full_cm, silent at silent_cm, times mob_gain). It takes hold up to a
+# few seconds into a line, so it is off by default.
+own_curve = 0
+full_cm = 300
+silent_cm = 1500
+floor = 0
+mob_gain = 0.7
+
+# Development only (leave 0): probe = 1 adds test keys (Ctrl+Shift+F5..F11); log = 1 writes natural-chatter-log.txt;
+# cost = 1 logs only the mod's own game-thread time every 30 s.
+probe = 0
+log = 0
+cost = 0
