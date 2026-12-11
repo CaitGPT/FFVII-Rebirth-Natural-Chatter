@@ -16,10 +16,17 @@ starts, with its distance from Cloud and from the camera.
 ## What the game does
 
 - Passer-by lines are 3D voices on SQEX SEAD audio components. Their assets sit under `Voice/<lang>/Field/.../NPC_`,
-  crowd reactions under `Character/Mob/`, Queen's Blood call-outs under `Resident/CardGame/`, Costa del Sol barkers
-  under `MeetupQuest/`. Main-cast field lines are under `PV_`, cutscenes under `Cut/`. [data, game turn 1]
-- All of these passer-by kinds use one attenuation asset, `Resident/Voice_Talk_Mob_Attenuation`: full volume to 5 m,
+  Queen's Blood call-outs under `Resident/CardGame/`, Costa del Sol barkers under `MeetupQuest/`. Main-cast field
+  lines are under `PV_`, cutscenes under `Cut/`. [data, game turn 1]
+- These passer-by kinds use one attenuation asset, `Resident/Voice_Talk_Mob_Attenuation`: full volume to 5 m,
   silent at 25 m. Writing its distances at runtime takes effect from the next line's first syllable. [game turn 1]
+- Crowd reactions are separate: the grunts and gasps of a passer-by Cloud walks up to or bumps into
+  (`Character/Mob/VO_{MB,MG,MM,MW,MX,MY}0000_00_*_Standard_voice_01..08`, 48 banks a language, each with a `look` and a
+  `hit` cue). They play on the voice volume, and every bank carries its own attenuation,
+  `Character/Voice_Mob_Look_Attenuation`: full volume to 2 m, silent at 10 m. Nothing else we sampled uses it (mob
+  footsteps and cloth use `Common_Mob_Attenuation`). Game code plays the cue when the passer-by turns to look or is
+  bumped, with no cooldown: one woman grunted twice in 2 s. An earlier version of this file put them on the passer-by
+  asset; turn 1 ran with sound effects at 0, which silences them, so it could not tell. [data, game 2026-12-11]
 - The listener is the camera. SEAD reads the whole UE listener transform: moving the listener 1 km up silenced every
   voice. `SetAudioListenerAttenuationOverride`, which moves only the distance point, does nothing for SEAD. [game turn 1]
 - A passer-by starts its line when Cloud enters its response area (mostly 4 m). Repeats are governed by the line's
@@ -118,6 +125,35 @@ them would clash with it.
   `Talk_LogOff_Vol_Rate` (0.1) while the party talks. They load, but we found no saved spot where party banter and
   passers-by overlap, so their effect is unmeasured. [data; effect a guess]
 
+### 4. Crowd reactions (Lua, 1.1.0)
+
+With the chatter quieter, what was left of a walk through town was a string of grunts: a passer-by turning to look at
+Cloud, or being bumped. Each crowd reaction bank carries `Character/Voice_Mob_Look_Attenuation` (full to 2 m, silent
+from 10 m) on the sound itself. The mod writes that asset's distances like the passer-by asset, from `crowd_range_m`
+(default 4: full to 0.8 m, silent from 4 m; 0 = the game's, -1 = silent). The asset isn't resident, so the mod never
+keeps the object: every 5 s it looks it up by path and writes it again when it is a new copy.
+
+Game check (2026-12-11, Epic, Costa del Sol, save `c08680a1092b`): jogging from the beach road to Dokaccha with voices
+at 10, sound effects, music and songs at 0, so the only sounds are voices. The log names every reaction and the
+attenuation on its sound (`Voice_Mob_Look_Attenuation`, the same object the mod wrote, its distances as written when
+the grunt started). A probe key (Ctrl+Shift+K, `probe = 1`) switched between the setting, the game's values and
+silent. Counting only reactions with no passer-by line within 4 s (the log notices a line up to a few seconds late).
+Distances are from the log, which notices a sound up to a second late while Cloud jogs at about 5 m/s, so they are
+approximate:
+
+| Crowd range | Reactions | Heard | Peak |
+| --- | --- | --- | --- |
+| The game's (10 m) | 12, at 1.1 to 6.4 m | 11 | -13 to -23 dBFS |
+| Silent | 8, at 3.6 to 6.5 m | 0 (one at -47 dBFS) | - |
+| 4 m (probe run) | 2, at 4.5 and 4.7 m | 0 | - |
+| 4 m (shipped settings, own run) | 4, at 1.8 to 6.5 m | 2 (1.8 and 3.3 m) | -14 to -15; -43 at 4 m; silent at 6.5 m |
+
+Whether the sound plays on the voice or the sound-effects volume: voices. With voices at 0 and sound effects at 5 no
+reaction stood out. Not checked: reactions within 4 m at the 4 m setting on their own (every one we caught overlapped a
+passer-by line), and the `hit` cue (bumps) apart from `look`; both use the same asset. Playing a reaction again from
+Lua (`SpawnSoundAtLocation`, by index or by the cue name `look`) made no sound, so the check used reactions as they
+happened.
+
 ## Dead ends
 
 - **An "Overhear" prompt** (the issue's first idea: silence chatter, play a line on a button press). We
@@ -149,8 +185,8 @@ session. [game turns 1, 3, 4, 6]
 
 The first two "with the mod" rows had the listener on Cloud, as the current default does. The turn 6 default rows
 (listener on the camera, shorter range, game turn 6; distances from the camera) put the loudest passer-by 1.6 dB
-under the quietest party line and about 4 dB under the party's median. Lines that play on the sound-effects volume
-(crowd murmurs, `VO_M*0000_00_*_Standard_voice_*`) are left out. Party banter barely changes with distance. Without the mod a passer-by 10 m away was louder than the party; with it
+under the quietest party line and about 4 dB under the party's median. Crowd reactions
+(`VO_M*0000_00_*_Standard_voice_*`, section 4) are left out. Party banter barely changes with distance. Without the mod a passer-by 10 m away was louder than the party; with it
 a passer-by at arm's length is about level with the party, and one across the square is well below it. The same
 Kalm lines (`KALMT_NPC_10_0200_8200..8300`) peaked at -8 to -10.5 dBFS from 10 to 11 m without the mod and -14 to
 -15 dBFS from 3 to 4 m with it.

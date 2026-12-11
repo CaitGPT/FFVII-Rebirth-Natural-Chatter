@@ -18,6 +18,9 @@ Passers-by in towns talk less often and less far:
   passer-by range: 734 lines in Kalm, Under Junon, Junon, Crow's Nest, the cargo ship, Costa del Sol, North Corel, the
   Gold Saucer, Cosmo Canyon and the Nibelheim flashback. Some used the main cast's sound setting, the rest the game's
   20 to 55 m talk ranges. One-off story lines are left alone.
+- **Quieter crowd reactions.** The grunts and gasps of a passer-by you walk up to or bump into now fade out 4 m from
+  you instead of 10 m, so the ones you used to hear from a few steps away are silent. `crowd_range_m` sets it (0 = the
+  game's, -1 = never heard).
 - **Optional: distance from the camera.** `listener_on_player = 0` keeps the game's listener on the camera.
 
 Main-cast lines, conversations, cutscenes, shop menus and quest dialogue are not changed.

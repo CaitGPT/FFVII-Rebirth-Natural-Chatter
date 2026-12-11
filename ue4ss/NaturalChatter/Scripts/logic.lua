@@ -28,6 +28,10 @@ M.DEFAULTS = {
     -- -1 = from range_m.
     asset_inner_cm = -1,
     asset_falloff_cm = -1,
+    -- How far the crowd's grunts and gasps (a passer-by reacting to you walking up or bumping them) can be heard, in metres,
+    -- with the same shape as range_m. They have their own setting in the game: full to 2 m, silent from 10 m. 0 = the
+    -- game's; -1 = silent. Read again at every load.
+    crowd_range_m = 4,
     -- Ctrl+Shift+<range_key> steps range_m through range_steps (0 = the game's range), saves it to settings.txt and
     -- applies it at once. Empty = no key.
     range_key = "V",
@@ -71,6 +75,8 @@ function M.parse_settings(text)
     if out.tick_ms < 50 then out.tick_ms = 50 end
     if out.range_m < 0 then out.range_m = 0 end
     if out.range_m > 50 then out.range_m = 50 end
+    if out.crowd_range_m < 0 then out.crowd_range_m = -1 end
+    if out.crowd_range_m > 50 then out.crowd_range_m = 50 end
     return out
 end
 
@@ -123,6 +129,14 @@ function M.asset_range(s)
     if s.asset_inner_cm >= 0 then inner = s.asset_inner_cm end
     if s.asset_falloff_cm >= 0 then falloff = s.asset_falloff_cm end
     return inner, falloff
+end
+
+-- The crowd reaction asset's inner radius and falloff (cm): -1, -1 keeps the game's; silent is 1, 1.
+function M.crowd_range(s)
+    local r = s.crowd_range_m
+    if r == 0 then return -1, -1 end
+    if r < 0 then return 1, 1 end
+    return math.floor(r * 20 + 0.5), math.floor(r * 80 + 0.5)
 end
 
 -- What kind of voice a sound asset is, from its path. Ambient passers-by are in Voice/<lang>/Field/<area>/NPC_<map>/,

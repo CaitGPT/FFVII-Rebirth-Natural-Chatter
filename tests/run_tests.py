@@ -50,6 +50,22 @@ class Logic(unittest.TestCase):
         s = self.logic.parse_settings("range_m = 400\n")
         self.assertEqual(s.range_m, 50)
 
+    def test_crowd_range(self):
+        L = self.logic
+        self.assertEqual(tuple(L.crowd_range(L.parse_settings(""))), (80, 320))               # default 4 m
+        self.assertEqual(tuple(L.crowd_range(L.parse_settings("crowd_range_m = 0\n"))), (-1, -1))   # the game's
+        self.assertEqual(tuple(L.crowd_range(L.parse_settings("crowd_range_m = -1\n"))), (1, 1))    # silent
+        self.assertEqual(tuple(L.crowd_range(L.parse_settings("crowd_range_m = -7\n"))), (1, 1))
+        self.assertEqual(L.parse_settings("crowd_range_m = 99\n").crowd_range_m, 50)
+
+    def test_main_compiles(self):
+        # main.lua calls the game at load, so only compile it
+        rt, _ = lua()
+        for name in ("main.lua", "logic.lua", "game_thread_gate.lua"):
+            src = (SCRIPTS / name).read_text(encoding="utf-8")
+            ok, err = rt.eval("function(s, n) local f, e = load(s, n) return f ~= nil, e end")(src, name)
+            self.assertTrue(ok, err)
+
     def test_range_key(self):
         L = self.logic
         steps = "7.5 10 12.5 15 0"

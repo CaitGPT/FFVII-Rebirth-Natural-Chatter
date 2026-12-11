@@ -19,6 +19,11 @@ listener_facing = cloud
 # ones. 0 = the game's own range (full to 5 m, silent from 25 m, measured from the camera).
 range_m = 10
 
+# How far the crowd's grunts and gasps (someone reacting as you walk up to them or bump into them) can be heard, in
+# metres from you, faded the same way. The game's own: full to 2 m, silent from 10 m (0 here). 4 = full to 0.8 m,
+# silent from 4 m. -1 = never heard. Takes effect at the next load.
+crowd_range_m = 4
+
 # Ctrl+Shift+ this key steps range_m through range_steps in the game (0 = the game's range), applies it at once and
 # saves it here. Leave range_key empty for no key. (asset_inner_cm / asset_falloff_cm below, if set, win.)
 range_key = V

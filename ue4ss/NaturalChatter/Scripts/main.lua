@@ -72,11 +72,14 @@ local state = {
     listener = settings.listener_on_player and "player" or "camera", listener_applied = nil,
     curve = settings.own_curve and "on" or "off",
     asset = "settings", asset_applied = nil, asset_object = nil, asset_vanilla = nil, asset_next_try = 0,
+    crowd = "settings", crowd_applied = nil, crowd_address = nil, crowd_vanilla = nil, crowd_next_try = 0,
     comps = {}, comp_count = 0, sound_kind = {},
     playing = 0, dirty = true,
 }
 
 local ASSET_PATH = "/Game/Sound/Config/Attenuation/Resident/Voice_Talk_Mob_Attenuation.Voice_Talk_Mob_Attenuation"
+-- The crowd's reactions (VO_M*0000_00_*_Standard_voice_*: the "look" and "hit" grunts) carry this one on the sound itself.
+local CROWD_PATH = "/Game/Sound/Config/Attenuation/Character/Voice_Mob_Look_Attenuation.Voice_Mob_Look_Attenuation"
 local MAX_COMPS = 1024
 
 -- Audio components as the game creates them: kept by address, looked at on the next tick (never during creation).
@@ -110,6 +113,9 @@ pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function() 
     local fresh = logic.parse_settings(read_file(MOD_DIR .. "settings.txt"))
     settings.range_m, settings.asset_inner_cm, settings.asset_falloff_cm =
         fresh.range_m, fresh.asset_inner_cm, fresh.asset_falloff_cm
+    settings.crowd_range_m = fresh.crowd_range_m
+    state.crowd_applied = nil
+    state.crowd_next_try = 0
     state.dirty = true
     state.fast = nil   -- objects from before the load may be freed: full check first
     if settings.probe then state.scan_at = os.clock() + 8 end
@@ -309,6 +315,48 @@ local function apply_asset(t)
         tostring(safe(function() return att.dBAttenuationAtMax end)), ok and "" or " (write failed)"))
 end
 
+-- The crowd reaction asset: state.crowd is "settings" (crowd_range_m), "vanilla" or "mute" (probe key). It isn't a resident
+-- asset, so it may be freed and loaded again: the object is never kept between checks (no IsValid on a freed object,
+-- issue 220). Every 5 s it is looked up by path again and written when it is a new copy or the mode changed.
+local function apply_crowd(t)
+    if t < state.crowd_next_try then return end
+    state.crowd_next_try = t + 5
+    -- whole-game-search ok: one StaticFindObject by path (a hash lookup), at most once per 5 s.
+    local object = safe(StaticFindObject, CROWD_PATH)
+    local address = object and safe(function() return object:GetAddress() end)
+    if not address or address == 0 then
+        if state.crowd_address ~= false then log("crowd attenuation asset not loaded") end
+        state.crowd_address = false
+        return
+    end
+    if address == state.crowd_address and state.crowd_applied == state.crowd then return end
+    local att = safe(function() return object.Attenuation end)
+    if not att then return end
+    if not state.crowd_vanilla then
+        state.crowd_vanilla = {
+            inner = safe(function() return att.AttenuationShapeExtents.X end),
+            falloff = safe(function() return att.FalloffDistance end),
+        }
+        log(string.format("crowd attenuation asset: inner %s falloff %s algorithm %s sead %s attenuate %s",
+            tostring(state.crowd_vanilla.inner), tostring(state.crowd_vanilla.falloff),
+            tostring(safe(function() return att.DistanceAlgorithm end)),
+            tostring(safe(function() return att.bEnableSQEXSEADVolumeAttenuate end)),
+            tostring(safe(function() return att.bAttenuate end))))
+    end
+    local inner, falloff = state.crowd_vanilla.inner, state.crowd_vanilla.falloff
+    local want_inner, want_falloff = -1, -1
+    if state.crowd == "settings" then want_inner, want_falloff = logic.crowd_range(settings)
+    elseif state.crowd == "mute" then want_inner, want_falloff = 1, 1 end
+    if want_inner >= 0 then inner, falloff = want_inner, want_falloff end
+    local ok = pcall(function()
+        att.AttenuationShapeExtents.X = inner
+        att.FalloffDistance = falloff
+    end)
+    state.crowd_address, state.crowd_applied = address, state.crowd
+    log(string.format("crowd attenuation asset set: %s inner %s falloff %s%s", state.crowd, tostring(inner),
+        tostring(falloff), ok and "" or " (write failed)"))
+end
+
 local function sound_kind(sound)
     local address = safe(function() return sound:GetAddress() end)
     if not address then return "other", "?" end
@@ -368,7 +416,8 @@ local function update_voices(t, pawn)
                             kind, name, logic.distance(where, here), logic.distance(where, camera),
                             where and string.format("%.0f,%.0f,%.0f", where.x, where.y, where.z) or "?",
                             state.listener, state.curve, state.asset,
-                            short_name(safe(function() return object.AttenuationSettings end))))
+                            short_name(safe(function() return object.AttenuationSettings end))
+                            .. "/" .. short_name(safe(function() return object.Sound.AttenuationSettings end))))
                     end
                 elseif not on and entry.on then
                     log(string.format("voice end %s %s %.1f s", entry.kind or "?", entry.name or "?", t - (entry.started or t)))
@@ -420,6 +469,7 @@ local function tick()
     state.pawn_seen = true
     apply_listener(pawn)
     apply_asset(t)
+    apply_crowd(t)
     if follow_voices then update_voices(t, pawn) end
 end
 
@@ -559,6 +609,13 @@ if settings.probe then
         log("facing " .. state.facing)
     end)
     key("F1", function() set_mode("game-range", "vanilla", "camera", 0.0) end)
+    -- Ctrl+Shift+K: the crowd reactions' range, settings -> the game's -> silent -> settings.
+    key("K", function()
+        state.crowd = ({settings = "vanilla", vanilla = "mute", mute = "settings"})[state.crowd] or "settings"
+        state.crowd_applied, state.crowd_next_try = nil, 0
+        apply_crowd(os.clock())
+        log("crowd mode " .. state.crowd)
+    end)
     key("F2", function() set_mode("x2", "x2", "player", 0.0) end)
     key("F11", function() set_mode("x3", "x3", "player", 0.0) end)
     key("F4", function() set_mode("x2-natural", "x2n", "player", 0.0) end)
