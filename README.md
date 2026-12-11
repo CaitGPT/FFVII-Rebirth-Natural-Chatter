@@ -1,6 +1,8 @@
 # Natural Chatter (FINAL FANTASY VII REBIRTH)
 
-Passers-by in towns talk less often and less far:
+In the game's towns, every passer-by can be heard from up to 25 m away, measured from the camera rather than from Cloud, and a passer-by can say the same line again 8 to 11 seconds later. Walking through Kalm or Junon, you hear several people talking at once, repeating themselves, some of them across the square or behind you.
+
+Natural Chatter makes passers-by sound like people near you:
 
 - **Shorter range, measured from you.** Passers-by fall silent 10 m from the character you control and are at full
   volume within 2 m (the game: silent from 25 m, full within 5 m, measured from the camera a few metres behind you).
