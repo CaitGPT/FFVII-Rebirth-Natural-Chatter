@@ -1,0 +1,18 @@
+{
+  "schema": 2,
+  "id": "caitgpt.naturalChatter",
+  "name": "Natural Chatter",
+  "description": "How far away you hear people in towns, and from where. Changes count at once.",
+  "version": "1.2.0",
+  "author": "CaitGPT",
+  "icon": "utility",
+  "config": { "file": "NaturalChatter.ini", "section": "NaturalChatter" },
+  "settings": [
+    { "id": "enabled", "label": "Enabled", "help": "Off: the game's own ranges and listener. Lines still wait longer before they repeat.", "default": true, "apply": "live" },
+    { "id": "hear_from", "label": "Hear From", "help": "Character: from where your character stands. Camera: from the camera, as in the game without the mod.", "default": "Character", "choices": ["Character", "Camera"], "apply": "live" },
+    { "id": "listener_facing", "label": "Sound Direction", "help": "Left and right follow your character (Cloud), the screen (Camera) or nothing (Centre). Only when you hear from the character.", "default": "Cloud", "choices": ["Cloud", "Camera", "Centre"], "apply": "live" },
+    { "id": "range_m", "label": "Passer-by Range (Metres)", "help": "How far away you hear people talking in the street. 0 is the game's own range, 25 metres.", "default": 10, "min": 0, "max": 50, "step": 0.5, "control": "slider", "apply": "live" },
+    { "id": "crowd_range_m", "label": "Crowd Reactions (Metres)", "help": "How far away you hear grunts and gasps from people you walk up to. 0 is the game's own, 10 metres. -1: never.", "default": 4, "min": -1, "max": 50, "step": 1, "control": "slider", "apply": "live" },
+    { "id": "range_key", "label": "Range Key (With Ctrl+Shift)", "help": "Ctrl, Shift and this key pick the next passer-by range while you play. none: no key.", "default": "V", "control": "text" }
+  ]
+}

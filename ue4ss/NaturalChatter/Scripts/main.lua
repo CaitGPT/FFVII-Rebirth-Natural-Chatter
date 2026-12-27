@@ -2,7 +2,7 @@
 --
 -- - The game measures a voice's distance from the camera. The mod puts that distance point on Cloud (the party leader),
 --   so turning the camera no longer makes a passer-by louder.
--- - Passer-by voices get a shorter, steeper curve and a lower level against the main cast (settings.txt).
+-- - Passer-by voices get a shorter range (NaturalChatter.ini, which is also the page in reLink).
 -- - The longer cooldown between lines is in the data pak, not here (docs/HOW-IT-WORKS.md).
 --
 -- Main-cast and cutscene voices are never touched: only sounds from the game's passer-by voice folders are.
@@ -17,14 +17,51 @@ local gate = require("game_thread_gate")
 local logic = require("logic")
 
 local function read_file(path)
-    local file = io.open(path, "r")
-    if not file then return nil end
+    local file, _, code = io.open(path, "rb")
+    if not file then return nil, code end
     local text = file:read("*a")
     file:close()
     return text
 end
+local function write_file(path, text)
+    local file = io.open(path, "wb")
+    if not file then return false end
+    local ok = file:write(text)
+    return file:close() and ok ~= nil
+end
 
-local settings = logic.parse_settings(read_file(MOD_DIR .. "settings.txt"))
+-- The settings are in End/Mods/NaturalChatter, beside reLink's page: reLink looks for pages there, and wants the file to
+-- be there when the game starts. So it is in the download, and an update puts a new one down; the mod keeps a copy of the
+-- player's here and fills the new one in from it (logic.first_ini).
+local GAME = MOD_DIR:match("^(.*[\\/])[Bb]inaries[\\/]")
+local INI, COPY = (GAME or "") .. "Mods/NaturalChatter/NaturalChatter.ini", MOD_DIR .. "settings-copy.ini"
+local ini_text, copy_text = nil, read_file(COPY)
+local function fill(text)
+    return logic.first_ini(text, require("default_ini"), copy_text, not copy_text and read_file(MOD_DIR .. "settings.txt") or nil)
+end
+do
+    local note = nil
+    for _, path in ipairs({GAME and INI or MOD_DIR .. "NaturalChatter.ini", MOD_DIR .. "NaturalChatter.ini"}) do
+        local text, code = read_file(path)
+        local there = text and text:find("%S")
+        INI = path
+        if not text and code ~= 2 then   -- 2: no such file. One that can't be read stays as it is.
+            note = "NaturalChatter.ini can't be read"
+            break
+        end
+        local filled = fill(there and text or (require("default_ini"):gsub("\n", "\r\n")))
+        if filled == text or write_file(path, filled) then
+            if filled ~= text then note = "NaturalChatter.ini " .. (there and "filled in" or "written") end
+            ini_text = filled
+            break
+        end
+        ini_text, note = filled, "NaturalChatter.ini can't be written"
+        if there then break end   -- write-protected. Otherwise there is no folder for it: beside the scripts then.
+    end
+    if note then print("[NaturalChatter] " .. note .. "\n") end
+end
+
+local settings = logic.parse_settings(ini_text or copy_text)
 local log_file = nil
 local function log(line)
     if not settings.log and not settings.probe and not settings.cost then return end
@@ -35,10 +72,9 @@ local function log(line)
     end
 end
 
-print(string.format("[NaturalChatter] loaded from %s; enabled=%s listener_on_player=%s own_curve=%s probe=%s\n",
-    MOD_DIR, tostring(settings.enabled), tostring(settings.listener_on_player), tostring(settings.own_curve),
+print(string.format("[NaturalChatter] loaded from %s; enabled=%s hear_from=%s range_m=%s crowd_range_m=%s probe=%s\n",
+    MOD_DIR, tostring(settings.enabled), settings.hear_from, tostring(settings.range_m), tostring(settings.crowd_range_m),
     tostring(settings.probe)))
-if not settings.enabled then return end
 
 local function safe(f, ...)
     local ok, value = pcall(f, ...)
@@ -69,7 +105,7 @@ end
 -- probe only: "distance_only" (the engine's distance-point override), "far_full" (1 km up). curve: "off", "on", "mute" (probe only). asset: "settings", "vanilla", "tight", "mute".
 local state = {
     controller = nil, pawn = nil, pawn_seen = false,
-    listener = settings.listener_on_player and "player" or "camera", listener_applied = nil,
+    listener = logic.listener(settings), listener_applied = nil,
     curve = settings.own_curve and "on" or "off",
     asset = "settings", asset_applied = nil, asset_object = nil, asset_vanilla = nil, asset_next_try = 0,
     crowd = "settings", crowd_applied = nil, crowd_address = nil, crowd_vanilla = nil, crowd_next_try = 0,
@@ -109,11 +145,7 @@ pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function() 
     state.listener_applied = nil
     state.asset_applied = nil
     state.asset_next_try = 0
-    -- the range can be changed while the game runs: read it again at every load (a small file, once per load)
-    local fresh = logic.parse_settings(read_file(MOD_DIR .. "settings.txt"))
-    settings.range_m, settings.asset_inner_cm, settings.asset_falloff_cm =
-        fresh.range_m, fresh.asset_inner_cm, fresh.asset_falloff_cm
-    settings.crowd_range_m = fresh.crowd_range_m
+    state.pawn_seen, state.look, state.look_next = false, true, 0   -- Options at the title screen: look at the file again
     state.crowd_applied = nil
     state.crowd_next_try = 0
     state.dirty = true
@@ -259,6 +291,14 @@ end
 -- {inner cm, falloff cm, distance algorithm (0 linear, 4 natural sound), dB at the falloff's end (natural sound only)}
 local ASSET_PRESETS = {vanilla = true, tight = {150, 1000}, mute = {1, 1},
     x2 = {150, 600, 0}, x3 = {100, 400, 0}, x2n = {150, 600, 4, -60.0}, x3n = {100, 400, 4, -60.0}}
+local function mode(asset) return settings.enabled and asset or "vanilla" end
+
+-- Whether passers-by and the crowd should have no left and right: with listener_facing = centre. Turning the listener on
+-- its side (steer) centres someone in front of Cloud but not someone beside him, so the assets lose their panning too.
+local function flat()
+    return settings.enabled and state.listener == "player" and (state.facing or settings.listener_facing) == "centre"
+end
+
 local function apply_asset(t)
     if state.asset_applied == state.asset then return end
     if not valid(state.asset_object) then
@@ -284,6 +324,7 @@ local function apply_asset(t)
             falloff_mode = safe(function() return att.FalloffMode end),
             sead = safe(function() return att.bEnableSQEXSEADVolumeAttenuate end),
             attenuate = safe(function() return att.bAttenuate end),
+            panned = safe(function() return att.bSpatialize end),
         }
         local v = state.asset_vanilla
         log(string.format("mob attenuation asset: inner %s falloff %s shape %s algorithm %s sead %s attenuate %s",
@@ -291,28 +332,32 @@ local function apply_asset(t)
             tostring(v.attenuate)))
     end
     local v = state.asset_vanilla
-    local inner, falloff, algorithm, dbmax, mode = v.inner, v.falloff, v.algorithm, v.dbmax, v.falloff_mode
-    if state.asset == "settings" then
+    local inner, falloff, algorithm, dbmax, falloff_mode = v.inner, v.falloff, v.algorithm, v.dbmax, v.falloff_mode
+    local asset, panned = mode(state.asset), v.panned
+    if panned ~= nil and flat() then panned = false end
+    if asset == "settings" then
         local want_inner, want_falloff = logic.asset_range(settings)
         if want_inner >= 0 then inner = want_inner end
         if want_falloff >= 0 then falloff = want_falloff end
-    elseif type(ASSET_PRESETS[state.asset]) == "table" then
-        local pr = ASSET_PRESETS[state.asset]
+    elseif type(ASSET_PRESETS[asset]) == "table" then
+        local pr = ASSET_PRESETS[asset]
         inner, falloff = pr[1], pr[2]
         if pr[3] then algorithm = pr[3] end
-        if pr[4] then dbmax, mode = pr[4], 1 end -- natural sound: silent beyond the falloff's end
+        if pr[4] then dbmax, falloff_mode = pr[4], 1 end -- natural sound: silent beyond the falloff's end
     end
     local ok = pcall(function()
         att.AttenuationShapeExtents.X = inner
         att.FalloffDistance = falloff
         if algorithm ~= nil then att.DistanceAlgorithm = algorithm end
         if dbmax ~= nil then att.dBAttenuationAtMax = dbmax end
-        if mode ~= nil then att.FalloffMode = mode end
+        if falloff_mode ~= nil then att.FalloffMode = falloff_mode end
+        if panned ~= nil then att.bSpatialize = panned end
     end)
     state.asset_applied = state.asset
-    log(string.format("mob attenuation asset set: %s inner %s falloff %s algorithm %s dB %s%s", state.asset, tostring(inner),
+    log(string.format("mob attenuation asset set: %s inner %s falloff %s algorithm %s dB %s left/right %s%s", asset, tostring(inner),
         tostring(falloff), tostring(safe(function() return att.DistanceAlgorithm end)),
-        tostring(safe(function() return att.dBAttenuationAtMax end)), ok and "" or " (write failed)"))
+        tostring(safe(function() return att.dBAttenuationAtMax end)), tostring(safe(function() return att.bSpatialize end)),
+        ok and "" or " (write failed)"))
 end
 
 -- The crowd reaction asset: state.crowd is "settings" (crowd_range_m), "vanilla" or "mute" (probe key). It isn't a resident
@@ -336,6 +381,7 @@ local function apply_crowd(t)
         state.crowd_vanilla = {
             inner = safe(function() return att.AttenuationShapeExtents.X end),
             falloff = safe(function() return att.FalloffDistance end),
+            panned = safe(function() return att.bSpatialize end),
         }
         log(string.format("crowd attenuation asset: inner %s falloff %s algorithm %s sead %s attenuate %s",
             tostring(state.crowd_vanilla.inner), tostring(state.crowd_vanilla.falloff),
@@ -345,16 +391,78 @@ local function apply_crowd(t)
     end
     local inner, falloff = state.crowd_vanilla.inner, state.crowd_vanilla.falloff
     local want_inner, want_falloff = -1, -1
-    if state.crowd == "settings" then want_inner, want_falloff = logic.crowd_range(settings)
-    elseif state.crowd == "mute" then want_inner, want_falloff = 1, 1 end
+    local crowd, panned = mode(state.crowd), state.crowd_vanilla.panned
+    if panned ~= nil and flat() then panned = false end
+    if crowd == "settings" then want_inner, want_falloff = logic.crowd_range(settings)
+    elseif crowd == "mute" then want_inner, want_falloff = 1, 1 end
     if want_inner >= 0 then inner, falloff = want_inner, want_falloff end
     local ok = pcall(function()
         att.AttenuationShapeExtents.X = inner
         att.FalloffDistance = falloff
+        if panned ~= nil then att.bSpatialize = panned end
     end)
     state.crowd_address, state.crowd_applied = address, state.crowd
-    log(string.format("crowd attenuation asset set: %s inner %s falloff %s%s", state.crowd, tostring(inner),
-        tostring(falloff), ok and "" or " (write failed)"))
+    log(string.format("crowd attenuation asset set: %s inner %s falloff %s left/right %s%s", crowd, tostring(inner),
+        tostring(falloff), tostring(safe(function() return att.bSpatialize end)), ok and "" or " (write failed)"))
+end
+
+local function apply_assets_again(t)
+    state.asset_applied, state.asset_next_try = nil, 0
+    state.crowd_applied, state.crowd_next_try = nil, 0
+    apply_asset(t)
+    apply_crowd(t)
+end
+
+local menu_api = nil
+local function menu()
+    -- One StaticFindObject of a class default object, kept for the session.
+    if not valid(menu_api) then menu_api = safe(StaticFindObject, "/Script/EndGame.Default__EndMenuAPI") end
+    return valid(menu_api) and menu_api or nil
+end
+
+-- Take over what has changed in NaturalChatter.ini: by the player on reLink's page, or by hand.
+local function read_settings(t)
+    local text = read_file(INI)
+    if not text or not text:find("%S") or text == ini_text then return end
+    local fresh, changed = logic.parse_settings(text), nil
+    if fresh.fresh then   -- a new file that couldn't be read or written at the start
+        text = fill(text)
+        write_file(INI, text)
+        fresh = logic.parse_settings(text)
+    end
+    ini_text = text
+    for _, k in ipairs(logic.LIVE) do
+        if settings[k] ~= fresh[k] then
+            changed = (changed and changed .. ", " or "") .. k .. " " .. tostring(fresh[k])
+            settings[k] = fresh[k]
+        end
+    end
+    if not changed then return end
+    log("settings changed: " .. changed)
+    local listener = logic.listener(settings)
+    if state.listener ~= listener then
+        clear_listener("settings")
+        state.listener = listener
+    end
+    state.next_full = 0
+    apply_assets_again(t)
+end
+
+-- Opening a file can take tens of milliseconds, so never while the player is just playing: once a second with the game's
+-- menu open (reLink's page is in it), once when it closes, and after a load (Options at the title screen).
+local function look_at_settings(t)
+    if t < (state.look_next or 0) then return end
+    state.look_next = t + 0.9
+    local open = false
+    if state.pawn_seen then   -- no game calls at the title screen
+        local api = menu()
+        open = api ~= nil and safe(function() return api:IsPauseMenuClosed() end) == false
+    end
+    if open or state.look then
+        read_settings(t)
+        if ini_text and copy_text ~= ini_text and write_file(COPY, ini_text) then copy_text = ini_text end
+    end
+    state.look = open
 end
 
 local function sound_kind(sound)
@@ -427,7 +535,7 @@ local function update_voices(t, pawn)
                     playing = playing + 1
                     if kind == "mob" then
                         local gain = 1.0
-                        if state.curve == "on" then
+                        if state.curve == "on" and settings.enabled then
                             gain = logic.gain(logic.distance(comp_location(object), here), settings)
                         elseif state.curve == "mute" then
                             gain = 0.0
@@ -458,6 +566,7 @@ local function tick()
         state.fast = nil
     end
     state.next_full = t + 1.0
+    look_at_settings(t)
     local pawn = current_pawn()
     if not pawn then return clear_listener("no party pawn") end
     if state.scan_at and t >= state.scan_at and scan_components then
@@ -467,6 +576,8 @@ local function tick()
         if talklog_probe then talklog_probe() end
     end
     state.pawn_seen = true
+    if not settings.enabled and not state.touched then return end   -- off from the start: nothing to put back
+    state.touched = true
     apply_listener(pawn)
     apply_asset(t)
     apply_crowd(t)
@@ -606,6 +717,7 @@ if settings.probe then
         state.facing = order[state.facing or settings.listener_facing] or "camera"
         state.listener_yaw = nil
         if state.fast then steer(state.fast) end
+        apply_assets_again(os.clock())
         log("facing " .. state.facing)
     end)
     key("F1", function() set_mode("game-range", "vanilla", "camera", 0.0) end)
@@ -694,35 +806,31 @@ LoopAsync(settings.tick_ms, function()
     return false
 end)
 
--- Ctrl+Shift+V (range_key): the next range, saved to settings.txt (so loads keep it), applied at once and shown in the
--- game's message log. The key callback isn't on the game thread: the file is written here, the game is touched there.
-local menu_api = nil
+-- Ctrl+Shift+V (range_key): the next range, saved to NaturalChatter.ini, applied at once and shown in the game's message log.
 local function show_notice(text)
     -- The game's own right-side message log (where "The elevator is broken." shows), plain text, no icon.
-    -- One StaticFindObject of a class default object, kept for the session.
-    if not valid(menu_api) then menu_api = safe(StaticFindObject, "/Script/EndGame.Default__EndMenuAPI") end
-    if not valid(menu_api) then log("no menu API for: " .. text) return end
-    local ok = pcall(function() menu_api:AddMessageLog_AnyThread(0, text, 0, 0, 0) end)
+    local api = menu()
+    if not api then log("no menu API for: " .. text) return end
+    local ok = pcall(function() api:AddMessageLog_AnyThread(0, text, 0, 0, 0) end)
     log("notice " .. text .. (ok and "" or " (call failed)"))
 end
-
-if settings.range_key ~= "" and Key[settings.range_key] then
-    local ok, err = pcall(RegisterKeyBind, Key[settings.range_key], {ModifierKey.CONTROL, ModifierKey.SHIFT}, function()
-        local value = logic.next_range(settings.range_steps, settings.range_m)
-        settings.range_m = value
-        local path = MOD_DIR .. "settings.txt"
-        local text = read_file(path)
-        if text then
-            local file = io.open(path, "w")
-            if file then file:write(logic.set_range_in_text(text, value)) file:close() end
-        end
-        log("range key: range_m " .. tostring(value))
-        gate.run(function()
-            state.asset_applied = nil
-            state.asset_next_try = 0
-            pcall(apply_asset, os.clock())
-            pcall(show_notice, logic.range_notice(value))
-        end)
+local function next_range()
+    read_settings(os.clock())   -- the page may just have changed it
+    if not settings.enabled then return end
+    local value = logic.next_range(settings.range_steps, settings.range_m)
+    settings.range_m = value
+    local text = ini_text and logic.set_range_in_text(ini_text, value)
+    if text and write_file(INI, text) then ini_text = text else log("NaturalChatter.ini not written") end
+    log("range key: range_m " .. tostring(value))
+    state.asset_applied = nil
+    state.asset_next_try = 0
+    pcall(apply_asset, os.clock())
+    pcall(show_notice, logic.range_notice(value))
+end
+if settings.range_key ~= "" and settings.range_key:lower() ~= "none" and Key[settings.range_key:upper()] then
+    -- The key's callback isn't on the game thread. All of it runs there: reLink writes the same file there too.
+    local ok, err = pcall(RegisterKeyBind, Key[settings.range_key:upper()], {ModifierKey.CONTROL, ModifierKey.SHIFT}, function()
+        gate.run(function() local done, e = pcall(next_range) if not done then log("range key error " .. tostring(e)) end end)
     end)
     if not ok then log("range key not registered: " .. tostring(err)) end
 end

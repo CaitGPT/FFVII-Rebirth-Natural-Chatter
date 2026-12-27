@@ -3,10 +3,8 @@ local M = {}
 
 M.DEFAULTS = {
     enabled = true,
-    -- Distance from Cloud, not the camera: the game's own volume curve is measured from the listener (the camera), so
-    -- the mod moves the listener's distance point onto the party leader. 0 leaves the game's camera listener.
-    -- Off by default (turn 5): with the listener at Cloud the game runs 2 to 5 fps slower while walking.
-    listener_on_player = false,
+    -- "character": the listener stands on Cloud (whoever you control). "camera" = the game's own listener.
+    hear_from = "character",
     -- The listener is turned again only when the camera's angle to Cloud moved this many degrees.
     turn_step_deg = 2,
     -- Development (turn 5 perf test): attach the override to the camera instead of Cloud (same place as the game's).
@@ -16,13 +14,13 @@ M.DEFAULTS = {
     listener_facing = "cloud",
     -- Our own volume curve for passers-by, on top of the game's: full volume within full_cm of Cloud, falling to
     -- floor at silent_cm (linear in decibels between them), times mob_gain everywhere. 0 = leave the game's level.
-    own_curve = true,
+    own_curve = false,
     full_cm = 300,
     silent_cm = 1500,
     floor = 0.0,
     mob_gain = 0.7,
     -- How far passers-by can be heard, in metres: silent from range_m, full volume within a fifth of it, a straight fade
-    -- between. 0 = the game's range (full to 5 m, silent from 25 m). Read again at every load.
+    -- between. 0 = the game's range (full to 5 m, silent from 25 m). Steps of 0.5, as on reLink's page.
     range_m = 10,
     -- Advanced: the game's passer-by attenuation asset in centimetres (vanilla 500 full volume, then 2000 to silence).
     -- -1 = from range_m.
@@ -30,10 +28,10 @@ M.DEFAULTS = {
     asset_falloff_cm = -1,
     -- How far the crowd's grunts and gasps (a passer-by reacting to you walking up or bumping them) can be heard, in metres,
     -- with the same shape as range_m. They have their own setting in the game: full to 2 m, silent from 10 m. 0 = the
-    -- game's; -1 = silent. Read again at every load.
+    -- game's; -1 = silent. Whole metres, as on reLink's page.
     crowd_range_m = 4,
-    -- Ctrl+Shift+<range_key> steps range_m through range_steps (0 = the game's range), saves it to settings.txt and
-    -- applies it at once. Empty = no key.
+    -- Ctrl+Shift+<range_key> steps range_m through range_steps (0 = the game's range), saves it to
+    -- NaturalChatter.ini and applies it at once. "none" = no key.
     range_key = "V",
     range_steps = "7.5 10 12.5 15 0",
     -- Development: probe keys (Ctrl+Shift+F5..F11) and a log file beside the scripts.
@@ -42,50 +40,65 @@ M.DEFAULTS = {
     -- Development: log the loop's own game-thread time every 30 s (no other logging, voices not followed).
     cost = false,
     tick_ms = 200,
+    -- A settings file the mod hasn't seen yet: M.first_ini.
+    fresh = false,
 }
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+
+-- The settings main.lua takes over while the game runs; the others count from the start of the game.
+M.LIVE = {"enabled", "hear_from", "listener_facing", "range_m", "crowd_range_m", "range_steps", "asset_inner_cm",
+    "asset_falloff_cm"}
+
+local ON = {["1"] = true, ["true"] = true, on = true, yes = true}
+local FACING = {cloud = "Cloud", camera = "Camera", centre = "Centre", center = "Centre"}
+
+-- A line's key (in lower case) and value, or nothing. Reads NaturalChatter.ini and the settings.txt of 1.1.0 and earlier.
+local function key_value(line)
+    local key, value = line:match("^%s*([%w_]+)%s*=(.*)$")
+    if key then return key:lower(), trim((value:gsub("[;#].*$", ""))) end
+end
+
+local function snap(n, step, least, most) return math.max(least, math.min(most, math.floor(n / step + 0.5) * step)) end
 
 function M.parse_settings(text)
     local out = {}
     for k, v in pairs(M.DEFAULTS) do out[k] = v end
     if not text then return out end
     for raw in text:gmatch("[^\r\n]+") do
-        local line = trim(raw)
-        if line ~= "" and line:sub(1, 1) ~= "#" then
-            local key, value = line:match("^([%w_]+)%s*=%s*(.-)$")
-            if key and M.DEFAULTS[key] ~= nil then
-                local default = M.DEFAULTS[key]
-                if type(default) == "boolean" then
-                    out[key] = (value == "1" or value:lower() == "true" or value:lower() == "on")
-                elseif type(default) == "number" then
-                    local n = tonumber(value)
-                    if n and n == n then out[key] = n end
-                else
-                    out[key] = value
-                end
-            end
+        local key, value = key_value(raw)
+        local default = M.DEFAULTS[key or ""]
+        if type(default) == "boolean" then
+            out[key] = ON[value:lower()] == true
+        elseif type(default) == "number" then
+            local n = tonumber(value)
+            if n and n == n then out[key] = n end
+        elseif default ~= nil then
+            out[key] = value
         end
     end
+    out.hear_from = out.hear_from:lower() == "camera" and "camera" or "character"
+    out.listener_facing = (FACING[out.listener_facing:lower()] or "Cloud"):lower()
     if out.silent_cm <= out.full_cm then out.silent_cm = out.full_cm + 1 end
     if out.floor < 0 then out.floor = 0 end
     if out.floor > 1 then out.floor = 1 end
     if out.mob_gain < 0 then out.mob_gain = 0 end
     if out.mob_gain > 2 then out.mob_gain = 2 end
     if out.tick_ms < 50 then out.tick_ms = 50 end
-    if out.range_m < 0 then out.range_m = 0 end
-    if out.range_m > 50 then out.range_m = 50 end
-    if out.crowd_range_m < 0 then out.crowd_range_m = -1 end
-    if out.crowd_range_m > 50 then out.crowd_range_m = 50 end
+    out.range_m = snap(out.range_m, 0.5, 0, 50)
+    out.crowd_range_m = out.crowd_range_m < 0 and -1 or snap(out.crowd_range_m, 1, 0, 50)
     return out
 end
+
+-- Whose ears: "player" (the listener stands on Cloud) or "camera" (the game's own).
+function M.listener(s) return s.enabled and s.hear_from == "character" and "player" or "camera" end
 
 -- The range after current in the steps list ("7.5 10 12.5 15 0"); the first step when current isn't in it.
 function M.next_range(steps, current)
     local list = {}
     for word in tostring(steps or ""):gmatch("%S+") do
         local n = tonumber(word)
-        if n and n == n and n >= 0 and n <= 50 then list[#list + 1] = n end
+        if n and n == n and n >= 0 and n <= 50 then list[#list + 1] = snap(n, 0.5, 0, 50) end
     end
     if #list == 0 then list = {7.5, 10, 12.5, 15, 0} end
     for i, v in ipairs(list) do
@@ -99,18 +112,69 @@ local function number_text(n)
     return (string.format("%.2f", n):gsub("0+$", ""):gsub("%.$", ""))
 end
 
--- settings.txt with its range_m line set to value (added at the end if missing); the rest kept as it is.
-function M.set_range_in_text(text, value)
-    text = text or ""
-    local line = "range_m = " .. number_text(value)
-    local out, n = text:gsub("([\r\n])range_m[ \t]*=[^\r\n]*", "%1" .. line, 1)
-    if n == 0 then
-        out, n = text:gsub("^range_m[ \t]*=[^\r\n]*", line, 1)
+-- The settings text with this key's value replaced, everything else kept as it is, comments and line ends included. A key
+-- that isn't there is added under [NaturalChatter], where reLink looks for it.
+function M.set_value(text, key, value)
+    local found, section = false, nil
+    local out = text:gsub("[^\r\n]+", function(line)
+        local name = key_value(line)
+        if name == key then
+            found = true
+            local head, rest = line:match("^([^=]*=[ \t]*)(.*)$")
+            return head .. value .. (rest:match("[ \t]*[;#].*$") or "")
+        end
+        if not section and line:lower():match("^%s*%[%s*naturalchatter%s*%]") then section = line end
+    end)
+    if found then return out end
+    local eol = text:find("\r\n", 1, true) and "\r\n" or "\n"
+    local line = key .. " = " .. value
+    if section then
+        local _, last = text:find(section, 1, true)
+        return text:sub(1, last) .. eol .. line .. text:sub(last + 1)
     end
-    if n == 0 then
-        out = text .. ((text == "" or text:sub(-1) == "\n") and "" or "\n") .. line .. "\n"
+    return text .. ((text == "" or text:sub(-1) == "\n") and "" or eol) .. "[NaturalChatter]" .. eol .. line .. eol
+end
+
+function M.set_range_in_text(text, value) return M.set_value(text, "range_m", number_text(value)) end
+
+local function values(text)
+    local out = {}
+    for line in (text or ""):gmatch("[^\r\n]+") do
+        local key, value = key_value(line)
+        if key == "listener_on_player" then key, value = "hear_from", ON[value:lower()] and "Character" or "Camera" end
+        if key and M.DEFAULTS[key] ~= nil then out[key] = value end
     end
     return out
+end
+
+-- reLink takes a page off its list when the file holds a value that isn't on the page, down to the capital letter. So
+-- every value a page row shows is written as the page has it; one the mod can't read becomes the default.
+function M.tidy(text)
+    local now, s = values(text), M.parse_settings(text)
+    local want = {hear_from = s.hear_from == "camera" and "Camera" or "Character", listener_facing = FACING[s.listener_facing],
+        range_m = number_text(s.range_m), crowd_range_m = number_text(s.crowd_range_m)}
+    if now.enabled ~= "0" and now.enabled ~= "1" then want.enabled = s.enabled and "1" or "0" end
+    if #(now.range_key or "") > 24 then want.range_key = M.DEFAULTS.range_key end
+    for key, value in pairs(want) do
+        if now[key] and now[key] ~= value then text = M.set_value(text, key, value) end
+    end
+    return text
+end
+
+-- The settings file at the start of the game. A new one (fresh = 1: a first install or an update) gets the player's values:
+-- from the copy the mod keeps, or from an older version's settings.txt. What was changed in the new file itself stays.
+function M.first_ini(text, default, saved, old)
+    if M.parse_settings(text).fresh then
+        local now, plain = values(text), values(default)
+        for key, value in pairs(values(saved or old)) do
+            if key == "range_key" and value == "" then value = "none" end
+            if key ~= "fresh" and value ~= "" and (now[key] == nil or now[key] == plain[key]) then
+                text = M.set_value(text, key, value)
+            end
+        end
+        text = M.set_value(text, "fresh", "0")
+    end
+    return M.tidy(text)
 end
 
 -- The line shown in the game's message log after the key.

@@ -1,7 +1,10 @@
-"""Offline tests: logic.lua under lupa, and the data spec generator. Run: python -I tests/run_tests.py"""
+"""Offline tests: the settings, main.lua against a mock game, reLink's page and the data spec generator.
+Run: python tests/run_tests.py"""
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +12,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "ue4ss" / "NaturalChatter" / "Scripts"
+OLD = (ROOT / "tests" / "settings-1.1.0.txt").read_text(encoding="utf-8")   # as 1.0.0 and 1.1.0 had it
 
 
 def lua():
@@ -28,14 +32,12 @@ class Logic(unittest.TestCase):
         self.assertEqual(s.full_cm, 250)
         self.assertEqual(s.mob_gain, 2)          # clamped
         self.assertEqual(s.silent_cm, 251)       # kept above full_cm
-        self.assertFalse(s.listener_on_player)
+        self.assertEqual(s.hear_from, "character")
 
     def test_shipped_settings_parse(self):
-        text = (ROOT / "ue4ss" / "NaturalChatter" / "settings.txt").read_text(encoding="utf-8")
-        s = self.logic.parse_settings(text)
-        self.assertTrue(s.enabled)
-        self.assertFalse(s.probe)
-        self.assertFalse(s.log)
+        s = self.logic.parse_settings(self.rt.eval('(require("default_ini"))'))
+        for key, value in self.logic.DEFAULTS.items():       # the file and the built-in defaults say the same
+            self.assertEqual(s[key], True if key == "fresh" else value, key)
         self.assertEqual(tuple(self.logic.asset_range(s)), (200, 800))
 
     def test_range(self):
@@ -61,7 +63,7 @@ class Logic(unittest.TestCase):
     def test_main_compiles(self):
         # main.lua calls the game at load, so only compile it
         rt, _ = lua()
-        for name in ("main.lua", "logic.lua", "game_thread_gate.lua"):
+        for name in ("main.lua", "logic.lua", "game_thread_gate.lua", "default_ini.lua"):
             src = (SCRIPTS / name).read_text(encoding="utf-8")
             ok, err = rt.eval("function(s, n) local f, e = load(s, n) return f ~= nil, e end")(src, name)
             self.assertTrue(ok, err)
@@ -79,12 +81,10 @@ class Logic(unittest.TestCase):
         self.assertEqual(out, "# head\nrange_m = 12.5\n\n# x range_m = 3\nrange_key = V\n")
         self.assertEqual(L.parse_settings(out).range_m, 12.5)
         self.assertEqual(L.set_range_in_text("range_m = 10\r\nlog = 0\r\n", 0), "range_m = 0\r\nlog = 0\r\n")
-        self.assertEqual(L.set_range_in_text("log = 0", 7.5), "log = 0\nrange_m = 7.5\n")
+        self.assertEqual(L.set_range_in_text("[NaturalChatter]\nlog = 0", 7.5), "[NaturalChatter]\nrange_m = 7.5\nlog = 0")
         self.assertEqual(L.range_notice(7.5), "Passer-by voices: heard up to 7.5 m")
         self.assertEqual(L.range_notice(10), "Passer-by voices: heard up to 10 m")
         self.assertEqual(L.range_notice(0), "Passer-by voices: the game's range")
-        shipped = L.parse_settings((ROOT / "ue4ss" / "NaturalChatter" / "settings.txt").read_text(encoding="utf-8"))
-        self.assertEqual((shipped.range_key, shipped.range_steps), ("V", "7.5 10 12.5 15 0"))
 
     def test_classify(self):
         c = self.logic.classify
@@ -109,6 +109,321 @@ class Logic(unittest.TestCase):
         s2 = self.logic.parse_settings("mob_gain = 0.5\n")
         self.assertAlmostEqual(g(0, s2), 1)            # face to face: full volume
         self.assertAlmostEqual(g(600, s2), 0.5 * g(600, s))   # from twice full_cm: mob_gain applies
+
+
+def relink_reads(text):
+    """The page's values as reLink 2.1.3 reads them (src/Ini.cpp). An error there takes the page off its list."""
+    page = json.loads((ROOT / "page" / "reFramework.json").read_text(encoding="utf-8"))
+    out, inside = {}, False
+    lines = {}
+    for line in text.replace("\r\n", "\n").split("\n"):
+        clean = line.strip(" \t")
+        if not clean or clean[0] in ";#":
+            continue
+        if clean[0] == "[":
+            inside = clean[1:clean.index("]")].strip().lower() == page["config"]["section"].lower()
+        elif inside and "=" in line:
+            key, value = line.split("=", 1)
+            assert key.strip().lower() not in lines, "duplicate INI key"
+            lines[key.strip().lower()] = re.split("[;#]", value)[0].strip(" \t")
+    for row in page["settings"]:
+        value, default = lines.get(row["id"].lower()), row["default"]
+        if value is None:
+            out[row["id"]] = default
+        elif isinstance(default, bool):
+            assert value.lower() in ("1", "0", "true", "false"), (row["id"], value)
+            out[row["id"]] = value.lower() in ("1", "true")
+        elif "min" in row:
+            assert re.fullmatch(r"[+-]?[0-9]*\.?[0-9]*", value) and re.search("[0-9]", value), (row["id"], value)
+            steps = (float(value) - row["min"]) / row["step"]
+            assert steps == int(steps) and row["min"] <= float(value) <= row["max"], (row["id"], value)
+            out[row["id"]] = float(value)
+        elif "choices" in row:
+            assert value in row["choices"], (row["id"], value)
+            out[row["id"]] = value
+        else:
+            assert len(value) <= 24, (row["id"], value)
+            out[row["id"]] = value
+    return out
+
+
+class Main(unittest.TestCase):
+    """main.lua in a mock game (tests/mock.lua), in a folder laid out as the game's."""
+    MOB, LOOK = "Resident/Voice_Talk_Mob_Attenuation", "Character/Voice_Mob_Look_Attenuation"
+
+    def setUp(self):
+        self.rt = None
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.end = pathlib.Path(tmp.name) / "End"
+
+    def start(self, change="", ini=None, copy=None, old=None, lua="", folder=True, again=False):
+        """Start the game. change: "key=value ..." in the shipped file, taken as one the mod has seen."""
+        from lupa import LuaRuntime
+        self.mod = self.end / "Binaries/Win64/ue4ss/Mods/NaturalChatter"
+        self.ini = self.end / "Mods/NaturalChatter/NaturalChatter.ini"
+        if not again:
+            shutil.rmtree(self.end, ignore_errors=True)
+            shutil.copytree(SCRIPTS, self.mod / "Scripts")
+            if folder:
+                self.ini.parent.mkdir(parents=True)
+            if ini is None:
+                ini = self.shipped()
+                if change:
+                    ini = ini.replace("fresh = 1", "fresh = 0")
+                    for pair in change.split():
+                        key, value = pair.split("=")
+                        ini, n = re.subn(rf"(?m)^{key} = [^\r\n]*", f"{key} = {value}", ini)
+                        self.assertEqual(n, 1)
+            if ini is not False and folder:
+                self.ini.write_bytes(ini.encode("utf-8"))
+            for name, text in (("settings-copy.ini", copy), ("settings.txt", old)):
+                if text is not None:
+                    (self.mod / name).write_bytes(text.encode("utf-8"))
+        self.rt = LuaRuntime(unpack_returned_tuples=True)
+        self.rt.execute((ROOT / "tests" / "mock.lua").read_text(encoding="utf-8"))
+        self.rt.execute(lua)
+        self.rt.execute(f'package.path = [[{(self.mod / "Scripts").as_posix()}/?.lua]]')
+        self.rt.execute(f'dofile([[{(self.mod / "Scripts" / "main.lua").as_posix()}]])')
+        self.W = self.rt.globals().W
+        return self.W
+
+    @staticmethod
+    def shipped():
+        return lua()[0].eval('(require("default_ini"))').replace("\n", "\r\n")
+
+    def played(self, *args, **kw):
+        W = self.start(*args, **kw)
+        W.load()
+        W.run(6)
+        return W
+
+    def d(self, path):
+        return tuple(self.W.distances(path))
+
+    def read(self):
+        return self.ini.read_bytes().decode("utf-8")
+
+    def page(self, key, value):
+        """What reLink does when the player changes a row: only the value is replaced."""
+        text, n = re.subn(rf"(?m)^{key} *= *[^\r\n]*", f"{key} = {value}", self.read())
+        self.assertEqual(n, 1)
+        self.ini.write_bytes(text.encode("utf-8"))
+        relink_reads(text)
+
+    def test_first_install(self):
+        W = self.played()
+        self.assertEqual(self.read(), self.shipped().replace("fresh = 1", "fresh = 0"))
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK)), ((200, 800), (80, 320)))
+        self.assertEqual((W.listener.yaw, W.listener.roll, W.panned(self.MOB), W.panned(self.LOOK)), (0, 0, True, True))
+        relink_reads(self.read())
+
+    def test_update_from_settings_txt(self):
+        old = OLD
+        for a, b in (("range_m = 10\n", "range_m = 12.3   # mine\n"), ("facing = cloud", "facing = camera"),
+                     ("listener_on_player = 1", "listener_on_player = 0"), ("range_key = V", "range_key =")):
+            self.assertIn(a, old)
+            old = old.replace(a, b, 1)
+        W = self.played(old=old)
+        got = relink_reads(self.read())
+        self.assertEqual((got["range_m"], got["listener_facing"], got["hear_from"], got["range_key"]),
+                         (12.5, "Camera", "Camera", "none"))
+        self.assertEqual((self.d(self.MOB), W.listener, W.binds["V"]), ((250, 1000), None, None))
+        self.assertEqual((self.mod / "settings.txt").read_text(encoding="utf-8"), old)       # untouched
+
+    def test_the_next_update_keeps_the_players_settings(self):
+        W = self.played(old=OLD)
+        W.menu_open = True
+        self.page("range_m", 7.5)
+        self.page("hear_from", "Camera")
+        W.run(1.2)
+        self.ini.write_bytes(self.shipped().replace("crowd_range_m = 4", "crowd_range_m = 6").encode("utf-8"))   # an update,
+        W = self.start(again=True)                                                          # and a change by hand in it
+        got = relink_reads(self.read())
+        self.assertEqual((got["range_m"], got["hear_from"], got["crowd_range_m"]), (7.5, "Camera", 6))
+        self.assertIn("fresh = 0", self.read())
+
+    def test_everything_back_to_the_defaults_stays_so(self):
+        W = self.played("range_m=7.5")
+        W.load(True)                                          # the title screen, where the mod doesn't look
+        self.page("range_m", 10)
+        self.start(again=True)
+        self.assertEqual(relink_reads(self.read())["range_m"], 10)
+
+    def test_a_change_by_hand_keeps_the_page(self):
+        self.start(ini="[NaturalChatter]\nenabled = yes\nhear_from = camera\nlistener_facing = center\nrange_m = 99\n"
+                       "crowd_range_m = 2.6\n")
+        self.assertEqual(relink_reads(self.read()), {"enabled": True, "hear_from": "Camera", "listener_facing": "Centre",
+                                                     "range_m": 50, "crowd_range_m": 3, "range_key": "V"})
+
+    def test_missing_file_is_written(self):
+        self.played(ini=False)
+        self.assertEqual(self.read(), self.shipped().replace("fresh = 1", "fresh = 0"))
+        self.assertEqual(self.d(self.MOB), (200, 800))
+
+    def test_without_the_page_folder(self):
+        self.played(ini=False, folder=False, old=OLD.replace("range_m = 10\n", "range_m = 15\n"))
+        self.assertIn("range_m = 15", (self.mod / "NaturalChatter.ini").read_text(encoding="utf-8"))
+        self.assertEqual(self.d(self.MOB), (300, 1200))
+        self.W.binds["V"]()
+        self.assertIn("range_m = 0", (self.mod / "NaturalChatter.ini").read_text(encoding="utf-8"))
+
+    def test_a_locked_file(self):
+        mine = self.shipped().replace("fresh = 1", "fresh = 0").replace("range_m = 10", "range_m = 12.5", 1)
+        W = self.start(copy=mine, lua='W.locked = "NaturalChatter.ini"')
+        self.assertEqual(self.read(), self.shipped())          # left alone
+        W.load()
+        W.run(3)
+        self.assertEqual(self.d(self.MOB), (250, 1000))
+        W.locked = None
+        W.load()
+        W.run(3)
+        self.assertEqual((self.read(), self.d(self.MOB)), (mine, (250, 1000)))
+        self.assertEqual((self.mod / "settings-copy.ini").read_bytes().decode("utf-8"), mine)
+
+    def test_a_write_protected_file(self):
+        self.start(ini=self.shipped().replace("range_m = 10", "range_m = 15", 1), lua="""
+            local open = io.open
+            io.open = function(path, how)
+                if how == "wb" and path:find("NaturalChatter.ini", 1, true) then return nil, path .. ": Permission denied", 13 end
+                return open(path, how)
+            end""")
+        self.W.load()
+        self.W.run(3)
+        self.assertEqual(self.d(self.MOB), (300, 1200))
+        self.assertIsNone(self.W.binds["V"]())                # nothing to save to, but it still works
+        self.assertEqual(self.d(self.MOB), (500, 2000))
+        self.W.menu_open = True                               # the one file the page and the mod share: no second one
+        self.ini.write_bytes(self.shipped().replace("range_m = 10", "range_m = 7.5", 1).encode("utf-8"))
+        self.W.run(1.2)
+        self.assertEqual(self.d(self.MOB), (150, 600))
+
+    def test_page_changes_at_once(self):
+        W = self.played()
+        W.menu_open = True
+        self.page("range_m", 15)
+        W.run(1.2)
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK)), ((300, 1200), (80, 320)))
+        self.page("crowd_range_m", -1)
+        W.run(1.2)
+        self.assertEqual(self.d(self.LOOK), (1, 1))
+        self.page("listener_facing", "Centre")
+        W.run(1.2)
+        self.assertEqual((W.listener.roll, W.panned(self.MOB), W.panned(self.LOOK)), (90, False, False))
+        self.page("listener_facing", "Camera")
+        W.run(1.2)
+        self.assertEqual((W.listener.roll, W.listener.yaw, W.panned(self.MOB), W.panned(self.LOOK)), (0, 90, True, True))
+        for _ in range(2):
+            self.page("hear_from", "Camera")
+            W.run(1.2)
+            self.assertIsNone(W.listener)
+            self.page("hear_from", "Character")
+            W.run(1.2)
+            self.assertIsNotNone(W.listener)
+        self.page("enabled", 0)
+        W.run(1.2)
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK), W.listener), ((500, 2000), (200, 800), None))
+        self.page("enabled", "true")
+        W.run(1.2)
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK)), ((300, 1200), (1, 1)))
+        self.assertIsNotNone(W.listener)
+
+    def test_centre_only_with_the_mods_listener(self):
+        for change, panned in (("listener_facing=Centre", False), ("listener_facing=Centre hear_from=Camera", True),
+                               ("listener_facing=Centre range_m=0", False), ("listener_facing=Centre enabled=0", True)):
+            W = self.played(change)
+            self.assertEqual((W.panned(self.MOB), W.panned(self.LOOK)), (panned, panned), change)
+
+    def test_hear_from_around_a_scene(self):
+        """Changed while a scene or a conversation has given the listener back: right from the moment they end."""
+        W = self.played()
+        for away, back in (("cutscene", None), ("no_pawn", None)):
+            for value, on in (("Camera", False), ("Character", True)):
+                W[away] = True
+                W.run(1.2)
+                self.assertIsNone(W.listener)
+                W.menu_open = True
+                self.page("hear_from", value)
+                W.run(1.2)
+                self.assertIsNone(W.listener)
+                W[away], W.menu_open = back, False
+                W.run(1.4)
+                self.assertEqual(W.listener is not None, on)
+
+    def test_a_change_just_before_the_menu_closes(self):
+        W = self.played()
+        W.menu_open = True
+        W.run(1)
+        self.page("range_m", 15)
+        W.menu_open = False
+        W.run(1.2)
+        self.assertEqual(self.d(self.MOB), (300, 1200))
+
+    def test_a_change_at_the_title_screen(self):
+        W = self.start()
+        W.load(True)
+        W.run(3)
+        self.assertIsNone(W.title_calls)                      # game calls there have closed the game
+        self.page("range_m", 15)
+        W.load()
+        W.run(3)
+        self.assertEqual(self.d(self.MOB), (300, 1200))
+
+    def test_no_file_opened_while_playing(self):
+        W = self.played()
+        before = W.opened["NaturalChatter.ini"], W.opened["settings-copy.ini"]
+        W.run(60)
+        self.assertEqual((W.opened["NaturalChatter.ini"], W.opened["settings-copy.ini"]), before)
+        W.menu_open = True
+        W.run(10)
+        self.assertLessEqual(W.opened["NaturalChatter.ini"] - before[0], 11)
+        self.assertEqual(W.opened["settings-copy.ini"], before[1])
+
+    def test_key_and_page_agree(self):
+        W = self.played()
+        self.page("range_m", 12.5)                            # not seen by the mod yet
+        W.binds["V"]()
+        self.assertIn("15 m", W.notice)
+        self.assertEqual((relink_reads(self.read())["range_m"], self.d(self.MOB)), (15, (300, 1200)))
+        self.page("crowd_range_m", 6)                         # another row: the key's value stays
+        W.menu_open = True
+        W.run(1.2)
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK)), ((300, 1200), (120, 480)))
+        self.assertEqual((self.mod / "settings-copy.ini").read_bytes(), self.ini.read_bytes())
+
+    def test_turned_off_from_the_start(self):
+        W = self.played("enabled=0")
+        W.binds["V"]()
+        self.assertEqual((self.d(self.MOB), W.listener, W.cleared, W.asset_searches), ((500, 2000), None, None, 0))
+        W.menu_open = True
+        self.page("enabled", 1)
+        W.run(1.4)
+        self.assertEqual((self.d(self.MOB), self.d(self.LOOK)), ((200, 800), (80, 320)))
+        self.assertIsNotNone(W.listener)
+
+    def test_no_key(self):
+        for key in ("none", "None", ""):
+            self.assertEqual(len(list(self.start("range_key=" + key).binds)), 0)
+
+
+class Page(unittest.TestCase):
+    """page/reFramework.json, the page in reLink, within the limits of its 2.1.3 source."""
+
+    def test_page(self):
+        page = json.loads((ROOT / "page" / "reFramework.json").read_text(encoding="utf-8"))
+        rt, logic = lua()
+        text = rt.eval('(require("default_ini"))')
+        live = set(logic.LIVE.values())
+        for key, limit in (("name", 28), ("description", 128), ("version", 24), ("author", 40)):
+            self.assertTrue(0 < len(page[key]) <= limit, key)
+        self.assertRegex(page["id"], r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
+        for s in page["settings"]:
+            self.assertTrue(len(s["label"]) <= 32 and len(s["help"]) <= 128, s["id"])
+            self.assertEqual(s.get("apply") == "live", s["id"] in live, s["id"])
+            if "min" in s:
+                self.assertEqual((s["max"] - s["min"]) % s["step"], 0)
+                self.assertLessEqual((s["max"] - s["min"]) / s["step"], 1000)
+        self.assertEqual(relink_reads(text), {s["id"]: s["default"] for s in page["settings"]})
 
 
 class Spec(unittest.TestCase):

@@ -49,7 +49,11 @@ zero rotation faces Cloud's way. Otherwise it calls `ClearAudioListenerOverride`
 - `cloud` (default since turn 9): zero, so left and right follow Cloud's body and turning the camera changes nothing.
 - `camera`: the camera's yaw minus Cloud's, so left and right follow the screen. Every 200 ms the mod re-reads the two
   yaws and calls again when the result moved 2 degrees or more (see Cost).
-- `centre`: roll 90, so the listener's right-hand side points up and no sound around Cloud pans.
+- `centre`: roll 90, so the listener's right-hand side points up. That alone centres only someone in front of Cloud
+  (turn 9 measured nothing else). In Remake, where the mod does the same, a speaker at the side still panned [game,
+  Remake]; so since 1.2.0 `centre` also turns `bSpatialize` off on the passer-by and crowd assets. [game, turn 11,
+  2026-12-26] A replayed line from 5 m away, Cloud turned to four sides: 0.0 dB between left and right each time (`Cloud`:
+  about 40 dB when he stands side-on), and -12.8 dBFS each time with the camera 2.3 to 8 m from the speaker.
 
 Turn 9, Costa del Sol, Cloud still 4.8 m from Dokaccha and facing him, the camera turned to 0, 90, 180 and 270 degrees
 from Cloud's yaw, his line replayed at each, peak left / right in dBFS [game turn 9]:
@@ -74,18 +78,18 @@ sounded normal [game, 2026-12-10, owner listening].
 ### 2. Shorter range (Lua)
 
 After each load the mod sets the attenuation asset's inner radius and fall-off from `range_m` (default 10: full volume
-to 2 m, silent from 10 m), reading that setting again at every load. The game's voice system fades passer-by voices in
+to 2 m, silent from 10 m). The game's voice system fades passer-by voices in
 a straight line between the two distances whatever curve the asset names: a "natural sound" curve gave the same
 levels as linear. Story lines spoken in the field (Priscilla's call for help in Under Junon) use
 `Common_Voice_Talk_Attenuation`, which the mod leaves alone. Advanced: `asset_inner_cm` and `asset_falloff_cm`.
 
-Ctrl+Shift+V (`range_key`, `range_steps`) moves `range_m` to the next step, writes it into `settings.txt` from the key
-handler (not the game thread), then on the game thread sets the asset again and calls the game's own
+Ctrl+Shift+V (`range_key`, `range_steps`) moves `range_m` to the next step, writes it into
+`NaturalChatter.ini`, sets the asset again (all on the game thread) and calls the game's own
 `EndMenuAPI.AddMessageLog_AnyThread` (no icon, default colour) to show the new range in the right-side message log.
 Writing to the `EndMessageLogs` widget directly (`AddMessage`) added nothing visible: the game opens that panel itself.
 
 A file check from the game loop can stall a frame on this PC (a small read or stat sometimes takes 10-70 ms), so the
-mod does not watch the settings file while you play; it reads it on loads only.
+mod does not watch the settings file while you play (see Settings).
 
 ### 3. Fewer repeats (data package)
 
@@ -153,6 +157,35 @@ reaction stood out. Not checked: reactions within 4 m at the 4 m setting on thei
 passer-by line), and the `hit` cue (bumps) apart from `look`; both use the same asset. Playing a reaction again from
 Lua (`SpawnSoundAtLocation`, by index or by the cue name `look`) made no sound, so the check used reactions as they
 happened.
+
+### 5. Settings (1.2.0)
+
+`End/Mods/NaturalChatter` holds the settings file and `reFramework.json`, the page in
+[reLink](https://github.com/SkylerWallace/reLink). What shaped it:
+
+- **reLink writes the file, the mod reads it.** The mod reads `NaturalChatter.ini` once a second while
+  `EndMenuAPI.IsPauseMenuClosed()` is false (Options is inside that menu), once when it closes, and after a load, which
+  covers Options at the title screen. Never while you just play. All of the page's rows but the key are live.
+- **The file has to be in the download.** reLink 2.1.0 closed the game at the start when a page's file was missing. So an
+  update puts a new file over the player's. The mod therefore keeps a copy (`settings-copy.ini` in its own folder),
+  written when it sees a change. `fresh = 1` marks a new file: at the start the mod fills it in from the copy, or from the
+  `settings.txt` of 1.1.0 and earlier, and sets it to 0. A value changed by hand in the new file wins.
+- **One value that isn't on the page takes the whole page away**, down to the capital letter (`cloud` for `Cloud`). So
+  `range_m` moves in steps of 0.5 and `crowd_range_m` in whole metres, and at the start the mod rewrites anything else in
+  the file as the page has it.
+
+[game, turn 11, reLink 2.1.0, Epic] Every live row counted within a second or so with Options still open, at the title screen
+too. An update over 1.1.0 and a second one over 1.2.0 kept the player's values. After a conversation the listener was back
+on Cloud when the field returned.
+
+### 6. Lines without a fade: none found
+
+In Remake some background lines are started without a distance rule and carry for up to 2 km, so we looked for the same
+here (2026-12-26). [data] Every free-talk line of a passer-by names a rule, bar one action in the Gold Saucer that has a
+25 m range of its own; none of the kind Remake has. [game] Of the 93 different passer-by lines in all our logs, every one played with such an asset, except the Run
+Wild and Wheelie attendants, which 1.0.0 had already moved. What is left: about 190 passer-by lines have a talk range of
+their own of 20 to 55 m (overrides 3, 4, 6 and 7; most on the cargo ship and in the Gold Saucer) and don't follow
+`range_m`. They do fade.
 
 ## Dead ends
 
