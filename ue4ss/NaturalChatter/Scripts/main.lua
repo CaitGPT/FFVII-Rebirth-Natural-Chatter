@@ -353,7 +353,7 @@ local function apply_asset(t)
         if falloff_mode ~= nil then att.FalloffMode = falloff_mode end
         if panned ~= nil then att.bSpatialize = panned end
     end)
-    state.asset_applied = state.asset
+    state.asset_applied, state.mob_reach = state.asset, {inner = inner, falloff = falloff}
     log(string.format("mob attenuation asset set: %s inner %s falloff %s algorithm %s dB %s left/right %s%s", asset, tostring(inner),
         tostring(falloff), tostring(safe(function() return att.DistanceAlgorithm end)),
         tostring(safe(function() return att.dBAttenuationAtMax end)), tostring(safe(function() return att.bSpatialize end)),
@@ -401,7 +401,7 @@ local function apply_crowd(t)
         att.FalloffDistance = falloff
         if panned ~= nil then att.bSpatialize = panned end
     end)
-    state.crowd_address, state.crowd_applied = address, state.crowd
+    state.crowd_address, state.crowd_applied, state.crowd_reach = address, state.crowd, {inner = inner, falloff = falloff}
     log(string.format("crowd attenuation asset set: %s inner %s falloff %s left/right %s%s", crowd, tostring(inner),
         tostring(falloff), tostring(safe(function() return att.bSpatialize end)), ok and "" or " (write failed)"))
 end
@@ -411,6 +411,134 @@ local function apply_assets_again(t)
     state.crowd_applied, state.crowd_next_try = nil, 0
     apply_asset(t)
     apply_crowd(t)
+end
+
+-- With listener_facing = centre: a sound without left and right gets no fade from the game, and no end to its range either
+-- (1.2.0: full volume at 40 m with a range of 10 m). So the mod fades passers-by and the crowd itself. Their lines play on
+-- a component on the speaker's body, so the people around are looked at, and the line's volume follows the distance.
+-- A conversation goes on after the character has walked away [game: its next lines at 14 and 27 m], and those lines would be
+-- at full volume too, so the places where lines were spoken in the last 20 seconds are looked at wherever the character is.
+-- Each line starts at full volume until it is found, and a grunt lasts a third of a second. So everyone within
+-- the longest range is looked at every tenth of a second, and once a second everyone up to 30 m.
+-- A line that was already playing when centre was chosen has the game's fade and is left alone (state.others). Nothing found
+-- here is kept: a finished line's component is freed.
+local AROUND = 3000
+local places = {}
+local function remember_place(at, t)
+    for i = #places, 1, -1 do
+        if t > places[i].till or logic.distance(at, places[i]) < 200 then table.remove(places, i) end
+    end
+    if #places >= 8 then table.remove(places, 1) end
+    places[#places + 1] = {x = at.x, y = at.y, z = at.z, till = t + 20}
+end
+local defaults = {}
+local function default_object(path)   -- class objects, which stay for as long as the game runs
+    if not valid(defaults[path]) then defaults[path] = safe(StaticFindObject, path) end
+    return valid(defaults[path]) and defaults[path] or nil
+end
+local function reach_of(voice, sound)
+    local own = safe(function() return voice.AttenuationSettings end)
+    if not valid(own) then own = safe(function() return sound.AttenuationSettings end) end   -- the crowd's is on the sound
+    local name = short_name(own)
+    if name == "Voice_Talk_Mob_Attenuation" then return state.mob_reach end
+    if name == "Voice_Mob_Look_Attenuation" then return state.crowd_reach end
+end
+local function address_of_voices()
+    local class = default_object("/Script/SQEXSEAD.SQEXSEADAudioComponent")
+    return class and safe(function() return class:GetAddress() end)
+end
+-- Adds a person's voices to found: a passer-by's line hangs on the body, the crowd's grunts on the mesh, behind its clothes and
+-- hair [game, 2026-12-28]. Sounds are attached last: from the end, up to the second thing that isn't one. There are dozens of
+-- people and each step costs a few microseconds, hence one pcall for all of a person and classes compared by address.
+local function add_voices(entry, class, found)
+    pcall(function()
+        local person = entry:get()
+        local function look(children, first)
+            local others = 0
+            for i = #children, first, -1 do
+                local child = children[i]
+                if child:IsValid() and child:GetClass():GetAddress() == class then
+                    found[#found + 1] = child
+                else
+                    others = others + 1
+                    if others == 2 then return end
+                end
+            end
+        end
+        look(person.CapsuleComponent.AttachChildren, 2)   -- 1: the mesh
+        local mesh = person.Mesh
+        if mesh:IsValid() then look(mesh.AttachChildren, 1) end
+    end)
+end
+-- What a voice says, or nil for anything else: most sounds on people are their clothes and steps (AS_, FS_, SE_).
+local function line_of(voice)
+    local sound = safe(function() return voice.Sound end)
+    local name = valid(sound) and short_name(sound)
+    if name and not name:find("^[AFS][SE]_") then return sound, name end
+end
+local function fade_lines(t, pawn)
+    if t < (state.lines_next or 0) then return end
+    local centre = flat()
+    if not centre and not state.faded then
+        state.others = nil
+        return
+    end
+    state.lines_next = t + 0.09
+    local crowd = state.crowd_reach and state.crowd_reach.inner + state.crowd_reach.falloff or 0
+    local longest = math.max(crowd, state.mob_reach and state.mob_reach.inner + state.mob_reach.falloff or 0)
+    local first, radius = centre and not state.others, AROUND
+    local wide = not centre or first or t >= (state.wide_next or 0)
+    if wide then state.wide_next = t + 1 else radius = math.min(AROUND, longest + 200) end
+    local kismet = default_object("/Script/Engine.Default__KismetSystemLibrary")
+    local character = default_object("/Script/Engine.Character")
+    local here = pawn_location(pawn)
+    if not kismet or not character or not here then return end
+    local people = {}
+    local ok, err = pcall(function()
+        kismet:SphereOverlapActors(pawn, {X = here.x, Y = here.y, Z = here.z}, radius, {2}, character, {}, people)   -- 2: pawns
+        for _, place in ipairs(places) do
+            if t <= place.till and logic.distance(here, place) > radius - 300 then
+                local more = {}
+                kismet:SphereOverlapActors(pawn, {X = place.x, Y = place.y, Z = place.z}, 500, {2}, character, {}, more)
+                for _, entry in ipairs(more) do people[#people + 1] = entry end
+            end
+        end
+    end)
+    if not ok then
+        state.lines_next = math.huge
+        return log("people around not readable: " .. tostring(err))
+    end
+    -- Between the wide looks not everyone is seen: what is known about the others stays.
+    local faded = centre and not wide and state.faded or nil
+    local others = centre and (not wide and state.others or {}) or nil
+    local voices, class = {}, address_of_voices()
+    for _, entry in ipairs(class and people or {}) do add_voices(entry, class, voices) end
+    for _, voice in ipairs(voices) do
+        local sound, name = line_of(voice)
+        local reach = sound and reach_of(voice, sound)
+        if reach and safe(function() return voice:IsPlaying() end) == true then
+            local id = name .. "@" .. tostring(safe(function() return voice:GetAddress() end))
+            local before = state.faded and state.faded[id]
+            if centre and (first or state.others[id]) then
+                others[id] = true
+            elseif centre or before then
+                local at = vec(safe(function() return voice:K2_GetComponentLocation() end))
+                local distance = logic.distance(here, at)
+                if at and reach ~= state.crowd_reach then remember_place(at, t) end
+                local gain = distance < math.huge and logic.fade(distance, reach.inner, reach.falloff) or 1
+                if math.abs(gain - (before or 1)) > 0.01 then
+                    -- At once: over a time shorter than one long frame the level overshoots below 0, which ends the line.
+                    safe(function() voice:AdjustVolume(0.0, gain, 0) end)
+                    log(string.format("fade %s at %.0f cm: %.2f", name, distance, gain))
+                else
+                    gain = before or 1
+                end
+                faded = faded or {}
+                faded[id] = gain
+            end
+        end
+    end
+    state.faded, state.others = faded, others
 end
 
 local menu_api = nil
@@ -553,13 +681,30 @@ local function update_voices(t, pawn)
 end
 
 local scan_components, talklog_probe
+-- A tick every tick_ms is often enough for the listener. With centre a new line has to be found quickly (see fade_lines), so
+-- the loop runs faster than that and due() lets the rest go by without a call to the game.
+local function rested(t)
+    local rest = (state.playing > 0 or state.listener == "player") and settings.tick_ms
+        or math.max(1, math.floor(500 / settings.tick_ms)) * settings.tick_ms
+    return t >= (state.ticked or 0) + rest / 1000 - 0.02
+end
+local function due()
+    local t = os.clock()
+    return rested(t) or state.fast ~= nil and flat() and t >= (state.lines_next or 0)
+end
 local function tick()
     local t = os.clock()
     local f = state.fast
+    if not rested(t) then   -- in between: only with centre
+        if f and valid(f.root) and valid(f.manager) then fade_lines(t, f.pawn) end
+        return
+    end
+    state.ticked = t
     if f and t < (state.next_full or 0) then
         -- between full checks: only turn the listener with the camera (game-thread cost, turn 4)
         if valid(f.root) and valid(f.manager) then
             steer(f)
+            fade_lines(t, f.pawn)
             if follow_voices then update_voices(t, f.pawn) end
             return
         end
@@ -581,6 +726,7 @@ local function tick()
     apply_listener(pawn)
     apply_asset(t)
     apply_crowd(t)
+    if not state.fast then fade_lines(t, pawn) end   -- otherwise the ticks in between do it
     if follow_voices then update_voices(t, pawn) end
 end
 
@@ -770,18 +916,14 @@ if settings.probe then
 end
 
 local busy = false
-local idle = 0
 local cost = {n = 0, ms = 0, max = 0, since = os.clock()}
-LoopAsync(settings.tick_ms, function()
-    idle = idle + 1
-    local every = (state.playing > 0 or state.listener == "player") and 1 or math.max(1, math.floor(500 / settings.tick_ms))
+LoopAsync(math.min(25, settings.tick_ms), function()
     if busy and os.clock() - busy > 5 then
         -- a queued tick that never ran (a load can drop the queue): don't wait on it for ever
         log("tick queued 5 s ago never ran; queuing again")
         busy = false
     end
-    if not busy and idle >= every and gate.is_ready() then
-        idle = 0
+    if not busy and gate.is_ready() and due() then
         -- Marked busy before queuing: the game thread can run the tick before gate.run returns, and setting busy from
         -- its return value afterwards left it set for good (turn 1: ticks stopped after a minute).
         busy = os.clock()

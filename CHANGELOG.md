@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Sound Direction set to Centre: passers-by and crowd reactions fade with distance again. In 1.2.0 they were heard at full volume from any distance.
+
 ## 1.2.0 (2026-12-27)
 
 - Settings page in reLink (Options, Mods, Natural Chatter): on or off, hear from the character or the camera, sound direction, passer-by range, crowd reactions, range key. Changes count at once, except the key.

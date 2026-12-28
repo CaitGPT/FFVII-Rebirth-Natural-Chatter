@@ -54,6 +54,7 @@ zero rotation faces Cloud's way. Otherwise it calls `ClearAudioListenerOverride`
   Remake]; so since 1.2.0 `centre` also turns `bSpatialize` off on the passer-by and crowd assets. [game, turn 11,
   2026-12-26] A replayed line from 5 m away, Cloud turned to four sides: 0.0 dB between left and right each time (`Cloud`:
   about 40 dB when he stands side-on), and -12.8 dBFS each time with the camera 2.3 to 8 m from the speaker.
+  With `bSpatialize` off the game also skips the fade (see Centre's own fade), so since 1.2.1 the mod fades these voices itself.
 
 Turn 9, Costa del Sol, Cloud still 4.8 m from Dokaccha and facing him, the camera turned to 0, 90, 180 and 270 degrees
 from Cloud's yaw, his line replayed at each, peak left / right in dBFS [game turn 9]:
@@ -247,6 +248,42 @@ camera turn by up to 0.2 s, and the hand-back to the camera can take up to 1 s. 
 followed one by one when `own_curve`, `probe` or `log` is on. The walking windows with the mod showed 6 to 14 frames
 a minute over 50 ms and the one without it none; the mod's own longest update was 3 to 5 ms, so those frames are not
 its updates, but we have not found their cause.
+
+## Centre's own fade (1.2.1)
+
+With `bSpatialize` off, the game's audio engine takes no notice of the distance. Version 1.2.0 with Centre, range 10: the same
+line at 1.9, 5, 8, 12, 20 and 40 m, 0 dB each time (+0.4 at most), and the crowd's asset the same. [game, turn 12, 2026-12-28, Costa del Sol,
+Epic] Remake keeps the cut at the end of the range; Rebirth doesn't. These don't bring the fade back: `bEnableSQEXSEADVolumeAttenuate`,
+`OmniRadius`. The listener's tilt alone, with `bSpatialize` on, fades, but only people on Cloud's own level stay in the middle: 1.5 m
+higher and 5 m to the side is 40 dB to one side.
+
+So with Centre the mod sets the volume of each voice (`fade_lines`):
+- Ten times a second it looks at the people within the longest range plus 2 m (`SphereOverlapActors`), and once a second within 30 m.
+- A passer-by's line is an audio component on the speaker's capsule, a grunt one on the mesh, behind the clothes. Other sounds on
+  people are named `AS_`, `FS_` or `SE_` and are left alone. A crowd sound carries its attenuation asset itself.
+- `AdjustVolume(0, level, 0)` sets the level at once. Over a time shorter than one long frame the level overshoots below 0, and that
+  ends the line. All three arguments are needed.
+- The game goes on with a conversation after Cloud has walked away: the next lines began at 12 and 24 m. So the places where lines
+  were spoken in the last 20 s are looked at as well, wherever Cloud is.
+
+Measured with the final build on people in Costa del Sol, against the same line at full level [game, turn 12]:
+
+| Speaker | 3.2 m | 5.6 m | 6.9 m | 9.6 m | 14 m |
+|---|---|---|---|---|---|
+| Passer-by, range 10 | -1.4 | -5.2 | -8.3 | -26.1 | silent |
+| By the formula | -1.4 | -5.2 | -8.3 | -26.1 | silent |
+
+Crowd, range 4: 2.3 m -6.3 (formula -5.6), 3.0 m -13.1 (-10.2), 5.6 m silent; the people sway by some 15 cm, and against the
+distance the mod read at that moment (2.48 and 3.14 m) both are within 2 dB. Left and right were equal everywhere. Range 0 with Centre: 5.6 m -0.3
+and 14 m -5.2, as the game's own range should be. Lines and grunts that people spoke by themselves faded too, one of them step by step
+from 6.7 to 10 m as Cloud walked off. Switching between Cloud and Centre in the menu worked both ways.
+
+What is left: a voice is at full volume until it is found, so for up to 0.1 s, and for up to a second if someone who hasn't spoken
+before starts more than 12 m away. A line that was already playing when Centre is chosen keeps the game's fade.
+
+Cost, on a PC slowed by other work: 28 to 34 ms of game-thread time a second among 15 people within 12 m and 42 within 30 m, against
+2 ms with Cloud or Camera, which do none of this. That is over our 10 ms budget; we have not measured it on an idle PC or in a quiet
+place. Earlier builds cost 44 to 105 ms: they looked up to 40 times a second, and checked all of a person's clothes.
 
 ## Smoothness while walking (turn 5)
 

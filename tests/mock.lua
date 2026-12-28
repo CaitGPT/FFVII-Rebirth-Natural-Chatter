@@ -6,7 +6,7 @@ local function object(class, fields)
     local o, a = fields or {}, W.addr
     o.IsValid = function() return not o.gone end
     o.GetAddress = function() return a end
-    o.GetClass = function() return {GetFName = function() return {ToString = function() return class end} end} end
+    o.GetClass = function() return {GetAddress = function() return "class " .. class end, GetFName = function() return {ToString = function() return class end} end} end
     o.GetFName = function() return {ToString = function() return o.name or class end} end
     o.GetFullName = function() return class .. " " .. (o.path or o.name or class) end
     return o
@@ -30,6 +30,38 @@ W.objects["/Script/EndGame.Default__EndMenuAPI"] = object("EndMenuAPI", {
         W.notice = select(2, ...)
     end,
     IsPauseMenuClosed = function() W.title_calls = W.title and (W.title_calls or 0) + 1 return not W.menu_open end})
+-- People around: SphereOverlapActors hands out everyone within its radius.
+W.people = {}
+W.objects["/Script/Engine.Character"] = object("Class")
+W.objects["/Script/SQEXSEAD.SQEXSEADAudioComponent"] = object("Class", {})
+W.objects["/Script/SQEXSEAD.SQEXSEADAudioComponent"].GetAddress = function() return "class SQEXSEADAudioComponent" end
+W.objects["/Script/Engine.Default__KismetSystemLibrary"] = object("KismetSystemLibrary",
+    {SphereOverlapActors = function(_, _, at, radius, types, class, ignore, found)
+        assert(type(at.X) == "number" and types[1] == 2 and class and type(ignore) == "table", "wrong arguments")
+        W.searches = (W.searches or 0) + 1
+        if radius >= 3000 then W.wide = (W.wide or 0) + 1 end
+        for _, a in ipairs(W.people) do
+            if math.abs(a.x - at.X) <= radius then found[#found + 1] = {get = function() return a end} end
+        end
+    end})
+function W.speaker(line, x, attenuation, on_the_sound)
+    local person = object("MW2703_00_C", {x = x})
+    local voice = object("SQEXSEADAudioComponent", {gain = 1, playing = true, Sound = object("SQEXSEADSound", {name = line,
+        AttenuationSettings = on_the_sound and object("SoundAttenuation", {name = on_the_sound}) or object("None", {gone = true})}),
+        AttenuationSettings = attenuation and object("SoundAttenuation", {name = attenuation}) or object("None", {gone = true})})
+    voice.IsPlaying = function() return voice.playing end
+    voice.K2_GetComponentLocation = function() return {X = person.x, Y = 0, Z = 0} end
+    voice.AdjustVolume = function(_, seconds, level, ...)
+        assert(level > 0, "0 ends the line") assert(seconds == 0, "a long frame overshoots") assert(select("#", ...) == 1, "three arguments")
+        voice.gain = level
+    end
+    local clothes = object("EndSyncPoseSkeletalMeshComponent")
+    person.Mesh = object("EndSkeletalMeshComponent", {AttachChildren = on_the_sound and {clothes, voice} or {clothes}})   -- grunts: on the mesh
+    person.CapsuleComponent = object("EndCharacterRootComponent", {AttachChildren = on_the_sound and {person.Mesh} or {person.Mesh, voice}})
+    person.voice = voice
+    W.people[#W.people + 1] = person
+    return person
+end
 -- Every file the mod opens is counted, by name.
 W.opened = {}
 local io_open = io.open
@@ -80,4 +112,7 @@ function W.load(title)
         if h[2] then h[2](arg) end
     end
 end
-function W.run(seconds) for _ = 1, seconds * 5 do W.clock = W.clock + 0.2 W.loop() end end
+function W.run(seconds, step)
+    step = step or 0.2
+    for _ = 1, math.floor(seconds / step + 0.5) do W.clock = W.clock + step W.loop() end
+end

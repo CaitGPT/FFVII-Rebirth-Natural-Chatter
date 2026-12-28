@@ -237,6 +237,14 @@ function M.gain(dist_cm, s)
     return g * (1 + (s.mob_gain - 1) * ramp)
 end
 
+-- Centre's own fade, the game's shape: full to inner, a straight fade over falloff (cm). Never 0, which would end the line.
+M.QUIET = 0.001
+function M.fade(distance, inner, falloff)
+    if distance <= inner then return 1 end
+    if falloff <= 0 then return M.QUIET end
+    return math.max(M.QUIET, 1 - (distance - inner) / falloff)
+end
+
 function M.distance(a, b)
     if not a or not b then return math.huge end
     local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z

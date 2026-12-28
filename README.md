@@ -78,7 +78,7 @@ been tried. On Epic Games only: the listener facing Cloud's way; the hand-back t
 (Priscilla's rescue in Under Junon); the callers in Costa del Sol (attraction and stall callers logged the game's
 ranges before the change and the passer-by range after it); Kalm, Under Junon and Cosmo Canyon loading and playing
 normally with their tables replaced; the settings page and live settings of 1.2.0, with reLink 2.1.0 and a keyboard
-(a controller and later reLink versions have not been tried). Callers in the other areas have not been visited. The data
+(a controller and later reLink versions have not been tried); the fade with sound direction Centre of 1.2.1. Callers in the other areas have not been visited. The data
 package replaces the game's event tables of those ten areas (twelve tables), so it clashes with another mod that edits one of them.
 
 A fan asked for this mod. Send us your own requests in a YouTube comment or on Nexus Mods.

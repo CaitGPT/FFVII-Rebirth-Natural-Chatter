@@ -334,6 +334,122 @@ class Main(unittest.TestCase):
             W = self.played(change)
             self.assertEqual((W.panned(self.MOB), W.panned(self.LOOK)), (panned, panned), change)
 
+    def test_centre_fades_everyone(self):
+        """Without left and right the game doesn't fade a sound at all, so the mod does (measured in the game, 2026-12-28)."""
+        W = self.played("listener_facing=Centre")
+        mob = W.speaker("COSTT_NPC_10_0100", 600, "Voice_Talk_Mob_Attenuation")
+        crowd = W.speaker("VO_MM0000_01", 240, None, "Voice_Mob_Look_Attenuation")   # the crowd's is on the sound itself
+        twin = W.speaker("VO_MM0000_01", 80, None, "Voice_Mob_Look_Attenuation")
+        story = W.speaker("C2410_MAIN_0600", 600, "Voice_Main_Attenuation")
+        W.run(1)
+        self.assertAlmostEqual(mob.voice.gain, 0.5)
+        self.assertAlmostEqual(crowd.voice.gain, 0.5)
+        self.assertEqual((twin.voice.gain, story.voice.gain), (1, 1))
+        for x, gain in ((800, 0.25), (1100, 0.001), (2500, 0.001), (150, 1)):
+            mob.x = x
+            W.run(1)
+            self.assertAlmostEqual(mob.voice.gain, gain)
+
+    def test_centre_with_the_games_range(self):
+        W = self.played("listener_facing=Centre range_m=0")
+        mob = W.speaker("COSTT_NPC_10_0100", 1500, "Voice_Talk_Mob_Attenuation")
+        W.run(1)
+        self.assertAlmostEqual(mob.voice.gain, 0.5)
+
+    def test_centre_finds_a_new_line_at_once(self):
+        """A line is at full volume until it is found: with centre the mod looks every 0.1 s, nearby only."""
+        W = self.start("listener_facing=Centre")
+        W.load()
+        W.run(6, 0.025)
+        W.searches, W.wide = 0, 0
+        W.run(10, 0.025)
+        self.assertGreater(W.searches, 80)
+        self.assertLess(W.wide, 25)                          # 30 m around only once a second
+        mob = W.speaker("COSTT_NPC_10_0100", 600, "Voice_Talk_Mob_Attenuation")
+        crowd = W.speaker("VO_MM0000_01", 240, None, "Voice_Mob_Look_Attenuation")
+        W.run(0.2, 0.025)
+        self.assertAlmostEqual(crowd.voice.gain, 0.5)
+        W.run(0.2, 0.025)
+        self.assertAlmostEqual(mob.voice.gain, 0.5)
+
+    def test_other_directions_look_at_nobody(self):
+        for change in ("listener_facing=Cloud", "listener_facing=Camera", "listener_facing=Centre hear_from=Camera",
+                       "listener_facing=Centre enabled=0"):
+            W = self.played(change)
+            mob = W.speaker("COSTT_NPC_10_0100", 600, "Voice_Talk_Mob_Attenuation")
+            W.run(3, 0.025)
+            self.assertEqual((W.searches, mob.voice.gain), (None, 1), change)
+
+    def test_centre_a_conversation_left_behind(self):
+        """Its next lines start at full volume at any distance (seen in the game, 2026-12-28), so they have to be found quickly."""
+        W = self.start("listener_facing=Centre")
+        W.load()
+        W.run(8, 0.025)
+        mob = W.speaker("COSTT_NPC_10_0200", 900, "Voice_Talk_Mob_Attenuation")
+        W.run(1, 0.025)
+        for x in range(900, 5000, 100):                      # walked away from, or away with someone who walks
+            mob.x = x
+            W.run(0.5, 0.025)
+        self.assertAlmostEqual(mob.voice.gain, 0.001)
+        for _ in range(3):
+            mob.voice.playing = False
+            W.run(6.3, 0.025)
+            mob.voice.gain, mob.voice.playing, mob.voice.Sound.name = 1, True, "COSTT_NPC_10_0300"
+            W.run(0.2, 0.025)
+            self.assertAlmostEqual(mob.voice.gain, 0.001)
+        mob.voice.playing = False
+        W.run(25, 0.025)
+        W.searches = 0
+        W.run(2, 0.025)
+        self.assertLess(W.searches, 22)                      # one a look again: the place is forgotten
+
+    def test_centre_a_grunt_from_someone_silent_so_far(self):
+        """Grunts hang on the mesh, beside clothes and hair (seen in the game, 2026-12-28); silent people are passed over."""
+        W = self.start("listener_facing=Centre")
+        W.load()
+        crowd = W.speaker("VO_MM0000_01", 240, None, "Voice_Mob_Look_Attenuation")
+        on = crowd.Mesh.AttachChildren
+        on[2] = None
+        W.run(8, 0.025)
+        self.assertEqual(crowd.voice.gain, 1)
+        on[2] = crowd.voice
+        W.run(0.2, 0.025)
+        self.assertAlmostEqual(crowd.voice.gain, 0.5)
+
+    def test_centre_chosen_in_the_middle_of_a_line(self):
+        W = self.played()
+        old = W.speaker("COSTT_NPC_10_0100", 600, "Voice_Talk_Mob_Attenuation")
+        W.run(1)
+        W.menu_open = True
+        self.page("listener_facing", "Centre")
+        W.run(2)
+        W.menu_open = False
+        new = W.speaker("COSTT_NPC_10_0200", 600, "Voice_Talk_Mob_Attenuation")
+        W.run(1)
+        self.assertEqual(old.voice.gain, 1)                  # it still has the game's fade: not twice
+        self.assertAlmostEqual(new.voice.gain, 0.5)
+        W.menu_open = True
+        self.page("listener_facing", "Cloud")
+        W.run(2)
+        W.menu_open = False
+        new.x = 800
+        W.run(1)
+        self.assertAlmostEqual(new.voice.gain, 0.25)         # it started without a fade, so the mod goes on to its end
+        new.voice.playing = False
+        W.run(1)
+        W.searches = 0
+        W.run(3)
+        self.assertEqual(W.searches, 0)
+
+    def test_centre_during_a_scene(self):
+        W = self.played("listener_facing=Centre")
+        W.cutscene = True
+        W.run(2)
+        mob = W.speaker("COSTT_NPC_10_0100", 600, "Voice_Talk_Mob_Attenuation")
+        W.run(1)
+        self.assertIsNone(W.listener)
+        self.assertAlmostEqual(mob.voice.gain, 0.5)
+
     def test_hear_from_around_a_scene(self):
         """Changed while a scene or a conversation has given the listener back: right from the moment they end."""
         W = self.played()
